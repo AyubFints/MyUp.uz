@@ -85,7 +85,18 @@ export const getDashboardStats = async (req, res) => {
 // Barcha shahobchalar ro'yxati (Super Admin uchun: tasdiqlangan, kutilayotgan va rad etilganlar to'liq tarixi)
 export const getAllStationsAdmin = async (req, res) => {
   try {
-    const result = await query(`
+    const isCompact = req.query.compact === '1' || req.query.compact === 'true';
+    const result = isCompact
+      ? await query(`
+          SELECT
+            s.id, s.name, s.lat, s.lng, s.address, s.city, s.phone,
+            s.is_open AS "isOpen", s.owner_id AS "ownerId",
+            s.is_approved AS "isApproved", s.created_at AS "createdAt",
+            s.status, s.rejected_at AS "rejectedAt", s.types, s.gas_pressure AS "gasPressure"
+          FROM stations s
+          ORDER BY s.created_at DESC
+        `)
+      : await query(`
       SELECT 
         s.id, s.name, s.lat, s.lng, s.address, s.city, s.phone,
         s.is_open AS "isOpen", s.reopen_time AS "reopenTime",

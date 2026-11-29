@@ -306,7 +306,7 @@ export default function AppDownloadPage({
             {/* 3D AX PIN LOGO (2-rasm) */}
             <div className="app-details-icon-wrapper">
               <img
-                src="/ax-app-icon-3d.jpg"
+                src="/ax-app-icon-3d.jpg?v=20261129"
                 alt="AX-Map Ilova Belgisi"
                 className="app-details-app-icon"
               />

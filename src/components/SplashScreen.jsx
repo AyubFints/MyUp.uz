@@ -76,7 +76,7 @@ export default function SplashScreen({ onComplete }) {
         <div className="splash-emblem-wrap">
           <div className="splash-emblem-glow-behind" />
           <img
-            src="/ax-logo-transparent.png?v=20261118"
+            src="/ax-app-icon-3d.jpg?v=20261129"
             alt="AX-Map Emblem"
             className="splash-emblem-img"
           />

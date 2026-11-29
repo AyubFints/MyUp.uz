@@ -4962,7 +4962,7 @@ export default function App() {
                       >
                         <div className="home-download-card-content">
                           <img
-                            src="/ax-app-icon-3d.jpg"
+                            src="/ax-app-icon-3d.jpg?v=20261129"
                             alt="AX-Map Ilova"
                             className="home-download-card-icon"
                           />
