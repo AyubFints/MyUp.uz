@@ -210,7 +210,7 @@ export const login = async (req, res) => {
         s.id, s.name, s.lat, s.lng, s.address, s.city, s.phone,
         s.is_open AS "isOpen", s.reopen_time AS "reopenTime",
         s.rating, s.rating_count AS "ratingCount", s.owner_id AS "ownerId",
-        s.is_approved AS "isApproved", s.status, s.rejected_at AS "rejectedAt", s.created_at AS "createdAt",
+        s.is_approved AS "isApproved", s.status, s.rejected_at AS "rejectedAt", s.rejected_seen_at AS "rejectedSeenAt", s.created_at AS "createdAt",
         s.description, s.images, s.verification_images AS "verificationImages", s.types, s.gas_pressure AS "gasPressure",
         COALESCE(
           json_object_agg(
@@ -228,9 +228,10 @@ export const login = async (req, res) => {
       LEFT JOIN fuel_prices fp ON s.id = fp.station_id
       LEFT JOIN station_amenities sa ON s.id = sa.station_id
       LEFT JOIN station_payments sp ON s.id = sp.station_id
-      WHERE s.owner_id = $1 
+      WHERE (s.owner_id = $1 
          OR (REGEXP_REPLACE(s.phone, '\\D', '', 'g') = $2 AND $2 != '')
-         OR (REGEXP_REPLACE(s.phone, '\\D', '', 'g') = $3 AND $3 != '')
+         OR (REGEXP_REPLACE(s.phone, '\\D', '', 'g') = $3 AND $3 != ''))
+        AND (s.status != 'rejected' OR s.rejected_seen_at IS NULL OR s.rejected_seen_at >= NOW() - INTERVAL '1 day')
       GROUP BY s.id, sa.station_id, sp.station_id
       ORDER BY s.created_at DESC`,
       [rawUser.id, userPhoneDigits, inputPhoneDigits]

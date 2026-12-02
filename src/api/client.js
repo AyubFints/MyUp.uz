@@ -199,6 +199,12 @@ export const api = {
       return request(`/stations/my${qs ? `?${qs}` : ''}`);
     },
 
+    markRejectedSeen: (payload = {}) =>
+      request('/stations/rejected-seen', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }),
+
     create: (stationData) =>
       request('/stations', {
         method: 'POST',

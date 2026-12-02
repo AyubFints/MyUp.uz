@@ -51,3 +51,18 @@ pool.on('error', (err, client) => {
 // Helper query function
 export const query = (text, params) => pool.query(text, params);
 
+// Rad etilgan manzillar va ko'rilgan vaqt ustunlarini avtomatik ta'minlash (idempotent)
+export const ensureRejectionSchema = async () => {
+  try {
+    await pool.query(`
+      ALTER TABLE stations ADD COLUMN IF NOT EXISTS status VARCHAR(32) DEFAULT 'pending';
+      ALTER TABLE stations ADD COLUMN IF NOT EXISTS rejected_at TIMESTAMPTZ DEFAULT NULL;
+      ALTER TABLE stations ADD COLUMN IF NOT EXISTS rejected_seen_at TIMESTAMPTZ DEFAULT NULL;
+    `);
+  } catch (err) {
+    console.warn('Schema tekshiruv ogohlantirish:', err.message);
+  }
+};
+
+ensureRejectionSchema();
+

@@ -23,13 +23,15 @@ export const getDashboardStats = async (req, res) => {
       query('SELECT COUNT(*)::int AS count FROM users'),
       query('SELECT COUNT(*)::int AS count FROM stations'),
       query("SELECT COUNT(*)::int AS count FROM stations WHERE is_open = true AND (status != 'rejected' OR status IS NULL)"),
-      query("SELECT COUNT(*)::int AS count FROM stations WHERE (is_approved = false OR status = 'pending') AND (status IS NULL OR status != 'rejected')"),
-      query("SELECT COUNT(*)::int AS count FROM stations WHERE is_approved = true OR status = 'approved'"),
+      query("SELECT COUNT(*)::int AS count FROM stations WHERE is_approved = false AND (status IS NULL OR status NOT IN ('rejected', 'approved')) AND rejected_at IS NULL"),
+      query("SELECT COUNT(*)::int AS count FROM stations WHERE (is_approved = true OR status = 'approved') AND (status IS NULL OR status != 'rejected')"),
       query("SELECT COUNT(*)::int AS count FROM stations WHERE status = 'rejected'"),
       query('SELECT COUNT(*)::int AS count FROM feedbacks'),
-      query('SELECT COUNT(*)::int AS count FROM feedbacks WHERE status = \'yangi\''),
+      query("SELECT id FROM feedbacks WHERE status = 'yangi' ORDER BY created_at DESC"),
       getLiveTrafficStats(),
     ]);
+
+    const newFeedbackIds = (newFeedbacksCount.rows || []).map((row) => row.id);
 
     // 2. Yoqilg'i turlari bo'yicha taqsimot
     const fuelStats = await query(`
@@ -70,7 +72,8 @@ export const getDashboardStats = async (req, res) => {
         pendingStations: pendingStationsCount.rows[0].count,
         rejectedStations: rejectedStationsCount.rows[0].count,
         totalFeedbacks: feedbacksCount.rows[0].count,
-        newFeedbacks: newFeedbacksCount.rows[0].count,
+        newFeedbacks: newFeedbackIds.length,
+        newFeedbackIds,
         averageMetanPressure: parseFloat(metanAvg.rows[0]?.avgPressure) || 0,
         fuelBreakdown: fuelStats.rows,
         recentFeedbacks: recentFeedbacks.rows,
@@ -92,7 +95,7 @@ export const getAllStationsAdmin = async (req, res) => {
             s.id, s.name, s.lat, s.lng, s.address, s.city, s.phone,
             s.is_open AS "isOpen", s.owner_id AS "ownerId",
             s.is_approved AS "isApproved", s.created_at AS "createdAt",
-            s.status, s.rejected_at AS "rejectedAt", s.types, s.gas_pressure AS "gasPressure"
+            s.status, s.rejected_at AS "rejectedAt", s.rejected_seen_at AS "rejectedSeenAt", s.types, s.gas_pressure AS "gasPressure"
           FROM stations s
           ORDER BY s.created_at DESC
         `)
@@ -102,7 +105,7 @@ export const getAllStationsAdmin = async (req, res) => {
         s.is_open AS "isOpen", s.reopen_time AS "reopenTime",
         s.rating, s.rating_count AS "ratingCount", s.owner_id AS "ownerId",
         s.is_approved AS "isApproved", s.created_at AS "createdAt",
-        s.status, s.rejected_at AS "rejectedAt",
+        s.status, s.rejected_at AS "rejectedAt", s.rejected_seen_at AS "rejectedSeenAt",
         s.description, s.images, s.verification_images AS "verificationImages", s.types, s.gas_pressure AS "gasPressure",
         u.first_name AS "ownerFirstName", u.last_name AS "ownerLastName", u.phone AS "ownerPhone",
         COALESCE(
@@ -138,7 +141,7 @@ export const approveStation = async (req, res) => {
   try {
     const { id } = req.params;
     const { isApproved } = req.body;
-    const isApprovedBool = Boolean(isApproved);
+    const isApprovedBool = isApproved === true || isApproved === 'true';
 
     if (!isUuid(id)) {
       return res.status(400).json({
@@ -149,7 +152,7 @@ export const approveStation = async (req, res) => {
 
     // 1. Manzilning bazadagi joriy holatini tekshirish
     const currentRes = await query(
-      `SELECT id, name, status, is_approved, rejected_at, owner_id, phone 
+      `SELECT id, name, status, is_approved, rejected_at, rejected_seen_at, owner_id, phone 
        FROM stations 
        WHERE id = $1 LIMIT 1`,
       [id]
@@ -188,9 +191,10 @@ export const approveStation = async (req, res) => {
          is_approved = $1, 
          status = $2, 
          rejected_at = $3, 
+         rejected_seen_at = NULL,
          updated_at = CURRENT_TIMESTAMP 
        WHERE id = $4
-       RETURNING id, name, lat, lng, address, city, phone, is_approved, status, rejected_at, owner_id`,
+       RETURNING id, name, lat, lng, address, city, phone, is_approved, status, rejected_at, rejected_seen_at, owner_id`,
       [
         isApprovedBool,
         isApprovedBool ? 'approved' : 'rejected',
@@ -226,14 +230,14 @@ export const approveStation = async (req, res) => {
       ]
     ).catch((logErr) => console.warn('Admin log yozishda ogohlantirish:', logErr.message));
 
-    // 6. Foydalanuvchining kalakolchikiga bildirishnoma yuborish
+    // 6. Foydalanuvchining bildirishnomalar (notifications) bo'limiga xabar yuborish
     try {
-      const notifTitle = isApprovedBool ? "Joylashuv tasdiqlandi!" : "Joylashuv rad etildi";
+      const notifTitle = isApprovedBool ? "Joylashuv tasdiqlandi!" : "Yaratgan manzilingiz rad etildi";
       const notifBadge = isApprovedBool ? "Tasdiqlandi" : "Rad etildi";
       const notifType = isApprovedBool ? "station_approved" : "station_rejected";
       const notifMsg = isApprovedBool
         ? "Joylashuv tasdiqlandi! Sizdan har kuni jonli ma'lumotlarni to'ldirib turishingizni so'rab qolamiz: gaz bosimini jonli kiritib turing, yoqilg'i narxlarini to'g'ri va jonli o'zgartirib turing hamda ochiq/yopiq holatlarini ham kiritib turing, iltimos!"
-        : `Siz kiritgan "${station.name}" manzili Dastur Administratsiyasi tomonidan rad etildi.`;
+        : `Siz yaratgan "${station.name}" manzili Dastur Administratsiyasi tomonidan rad etildi.`;
 
       let safeOwnerId = isUuid(station.owner_id) ? station.owner_id : null;
       let targetUserPhone = station.phone || null;
@@ -245,13 +249,21 @@ export const approveStation = async (req, res) => {
         }
       } else if (targetUserPhone) {
         const pDigits = targetUserPhone.replace(/\D/g, '');
-        if (pDigits) {
-          const uRes = await query(`SELECT id, phone FROM users WHERE REGEXP_REPLACE(phone, '\\D', '', 'g') = $1 LIMIT 1`, [pDigits]).catch(() => ({ rows: [] }));
+        const last9 = pDigits.length >= 9 ? pDigits.slice(-9) : pDigits;
+        if (last9) {
+          const uRes = await query(
+            `SELECT id, phone FROM users WHERE REGEXP_REPLACE(phone, '\\D', '', 'g') = $1 OR ($2 != '' AND LENGTH($2) = 9 AND RIGHT(REGEXP_REPLACE(phone, '\\D', '', 'g'), 9) = $2) LIMIT 1`,
+            [pDigits, last9]
+          ).catch(() => ({ rows: [] }));
           if (uRes.rows.length > 0) {
             safeOwnerId = uRes.rows[0].id;
             targetUserPhone = uRes.rows[0].phone || targetUserPhone;
           }
         }
+      }
+
+      if (targetUserPhone && targetUserPhone.includes('+998+998')) {
+        targetUserPhone = targetUserPhone.replace('+998+998', '+998');
       }
 
       const safeStationId = isUuid(station.id) ? station.id : null;
@@ -278,6 +290,8 @@ export const approveStation = async (req, res) => {
       status: isApprovedBool ? 'approved' : 'rejected',
       rejectedAt: isApprovedBool ? null : (station.rejected_at || new Date().toISOString()),
       rejected_at: isApprovedBool ? null : (station.rejected_at || new Date().toISOString()),
+      rejectedSeenAt: null,
+      rejected_seen_at: null,
     };
 
     res.json({

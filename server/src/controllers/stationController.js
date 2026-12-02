@@ -14,7 +14,7 @@ export const getAllStations = async (req, res) => {
         s.id, s.name, s.lat, s.lng, s.address, s.city, s.phone,
         s.is_open AS "isOpen", s.reopen_time AS "reopenTime",
         s.rating, s.rating_count AS "ratingCount", s.owner_id AS "ownerId",
-        s.is_approved AS "isApproved", s.status, s.rejected_at AS "rejectedAt", s.created_at AS "createdAt",
+        s.is_approved AS "isApproved", s.status, s.rejected_at AS "rejectedAt", s.rejected_seen_at AS "rejectedSeenAt", s.created_at AS "createdAt",
         s.description, s.images, s.verification_images AS "verificationImages", s.types, s.gas_pressure AS "gasPressure",
         COALESCE(
           json_object_agg(
@@ -39,7 +39,7 @@ export const getAllStations = async (req, res) => {
     if (!includeAll) {
       baseQuery += ` AND s.is_approved = true AND (s.status = 'approved' OR s.status IS NULL)`;
     } else {
-      baseQuery += ` AND (s.rejected_at IS NULL OR s.rejected_at >= NOW() - INTERVAL '1 day')`;
+      baseQuery += ` AND (s.status != 'rejected' OR s.rejected_seen_at IS NULL OR s.rejected_seen_at >= NOW() - INTERVAL '1 day')`;
     }
 
     if (city) {
@@ -145,7 +145,7 @@ export const getMyStations = async (req, res) => {
         s.id, s.name, s.lat, s.lng, s.address, s.city, s.phone,
         s.is_open AS "isOpen", s.reopen_time AS "reopenTime",
         s.rating, s.rating_count AS "ratingCount", s.owner_id AS "ownerId",
-        s.is_approved AS "isApproved", s.status, s.rejected_at AS "rejectedAt", s.created_at AS "createdAt",
+        s.is_approved AS "isApproved", s.status, s.rejected_at AS "rejectedAt", s.rejected_seen_at AS "rejectedSeenAt", s.created_at AS "createdAt",
         s.description, s.images, s.verification_images AS "verificationImages", s.types, s.gas_pressure AS "gasPressure",
         COALESCE(
           json_object_agg(
@@ -167,10 +167,29 @@ export const getMyStations = async (req, res) => {
         ($1::uuid IS NOT NULL AND s.owner_id = $1::uuid)
         OR ($2 != '' AND REGEXP_REPLACE(s.phone, '\\D', '', 'g') = $2)
       )
-      AND (s.status != 'rejected' OR s.rejected_at IS NULL OR s.rejected_at >= NOW() - INTERVAL '1 day')
+      AND (s.status != 'rejected' OR s.rejected_seen_at IS NULL OR s.rejected_seen_at >= NOW() - INTERVAL '1 day')
       GROUP BY s.id, sa.station_id, sp.station_id
       ORDER BY s.created_at DESC
     `;
+
+    // Ko'rilganidan keyin 24 soat o'tgan rad etilgan manzillarni bazadan avtomatik tozalash
+    const expiredRes = await query(
+      `SELECT id FROM stations
+       WHERE (
+         ($1::uuid IS NOT NULL AND owner_id = $1::uuid)
+         OR ($2 != '' AND REGEXP_REPLACE(phone, '\\D', '', 'g') = $2)
+       )
+       AND status = 'rejected'
+       AND rejected_seen_at IS NOT NULL
+       AND rejected_seen_at < NOW() - INTERVAL '1 day'`,
+      [targetOwnerId, phoneDigits || '']
+    ).catch(() => ({ rows: [] }));
+
+    if (expiredRes.rows.length > 0) {
+      const expiredIds = expiredRes.rows.map((r) => r.id);
+      await query('UPDATE user_notifications SET station_id = NULL WHERE station_id = ANY($1::uuid[])', [expiredIds]).catch(() => {});
+      await query('DELETE FROM stations WHERE id = ANY($1::uuid[])', [expiredIds]).catch(() => {});
+    }
 
     const result = await query(baseQuery, [targetOwnerId, phoneDigits || '']);
     const stations = result.rows.map((st) => {
@@ -178,13 +197,15 @@ export const getMyStations = async (req, res) => {
         ? st.types 
         : Object.keys(st.prices || {});
       const metanP = st.pressures?.metan || st.gasPressure || (typeList.includes('metan') ? 200 : null);
-      const isApprovedBool = Boolean(st.isApproved);
-      const finalStatus = st.status || (isApprovedBool ? 'approved' : 'pending');
+      const finalStatus = st.status || (st.isApproved ? 'approved' : 'pending');
+      const isApprovedBool = Boolean(st.isApproved) && finalStatus !== 'rejected';
       return {
         ...st,
         isApproved: isApprovedBool,
+        is_approved: isApprovedBool,
         status: finalStatus,
         rejectedAt: st.rejectedAt || null,
+        rejectedSeenAt: st.rejectedSeenAt || null,
         type: typeList,
         gasPressure: metanP,
         images: Array.isArray(st.images) && st.images.length > 0 
@@ -193,16 +214,16 @@ export const getMyStations = async (req, res) => {
       };
     });
 
-    // Foydalanuvchi hisobidagi has_location holatini bazadagi haqiqiy shahobchalar soniga moslash (rad etilganlarni hisobga olmaslik)
+    // Foydalanuvchi hisobidagi has_location holatini bazadagi shahobchalar soniga moslash
     const activeStations = stations.filter(s => s.status !== 'rejected');
     if (activeStations.length > 0) {
       await query(
         `UPDATE users SET has_location = true, can_add_station = true WHERE id = $1 AND (has_location = false OR can_add_station = false)`,
         [targetOwnerId]
       ).catch(() => {});
-    } else {
+    } else if (stations.length === 0) {
       await query(
-        `UPDATE users SET has_location = false, location_name = NULL WHERE id = $1 AND role != 'super_admin' AND has_location = true`,
+        `UPDATE users SET has_location = false, location_name = NULL WHERE id = $1 AND role != 'super_admin' AND has_location = true AND COALESCE(registered_via_location, false) = false`,
         [targetOwnerId]
       ).catch(() => {});
     }
@@ -217,6 +238,66 @@ export const getMyStations = async (req, res) => {
   } catch (err) {
     console.error('GetMyStations xatosi:', err);
     res.status(500).json({ success: false, message: 'Shahobchalarni yuklashda xatolik: ' + err.message });
+  }
+};
+
+// Foydalanuvchi rad etilgan manzilni ko'rgan vaqtni qayd etish (shundan so'ng 24 soat o'tgach profildan o'chadi)
+export const markRejectedStationsSeen = async (req, res) => {
+  try {
+    const userId = req.user?.id || req.body?.userId || null;
+    const phone = req.body?.phone || req.user?.phone || null;
+    const rawIds = Array.isArray(req.body?.stationIds) ? req.body.stationIds : [];
+    const validIds = rawIds.filter((id) => isUuid(id));
+    const phoneDigits = phone ? String(phone).replace(/\D/g, '') : '';
+    const last9 = phoneDigits.length >= 9 ? phoneDigits.slice(-9) : '';
+    let targetOwnerId = isUuid(userId) ? userId : null;
+
+    if (!targetOwnerId && phoneDigits) {
+      const uRes = await query(
+        `SELECT id FROM users WHERE REGEXP_REPLACE(phone, '\\D', '', 'g') = $1 OR ($2 != '' AND RIGHT(REGEXP_REPLACE(phone, '\\D', '', 'g'), 9) = $2) LIMIT 1`,
+        [phoneDigits, last9]
+      ).catch(() => ({ rows: [] }));
+      if (uRes.rows.length > 0) targetOwnerId = uRes.rows[0].id;
+    }
+
+    if (!targetOwnerId && !phoneDigits) {
+      return res.json({ success: true, stations: [] });
+    }
+
+    const conditions = ["status = 'rejected'"];
+    const params = [];
+    const ownerConds = [];
+
+    if (targetOwnerId) {
+      params.push(targetOwnerId);
+      ownerConds.push(`owner_id = $${params.length}::uuid`);
+    }
+    if (phoneDigits) {
+      params.push(phoneDigits, last9);
+      ownerConds.push(
+        `(REGEXP_REPLACE(phone, '\\D', '', 'g') = $${params.length - 1} OR ($${params.length} != '' AND RIGHT(REGEXP_REPLACE(phone, '\\D', '', 'g'), 9) = $${params.length}))`
+      );
+    }
+    conditions.push(`(${ownerConds.join(' OR ')})`);
+
+    if (validIds.length > 0) {
+      params.push(validIds);
+      conditions.push(`id = ANY($${params.length}::uuid[])`);
+    }
+
+    const result = await query(
+      `UPDATE stations
+       SET rejected_seen_at = COALESCE(rejected_seen_at, CURRENT_TIMESTAMP),
+           updated_at = CURRENT_TIMESTAMP
+       WHERE ${conditions.join(' AND ')}
+       RETURNING id, rejected_seen_at AS "rejectedSeenAt"`,
+      params
+    );
+
+    res.json({ success: true, stations: result.rows });
+  } catch (err) {
+    console.error('MarkRejectedStationsSeen xatosi:', err);
+    res.status(500).json({ success: false, message: 'Rad etilgan manzil vaqtini qayd etishda xatolik.' });
   }
 };
 
@@ -314,7 +395,7 @@ export const createStation = async (req, res) => {
         `SELECT s.id, s.name, s.lat, s.lng, s.address, s.city, s.phone,
                 s.is_open AS "isOpen", s.reopen_time AS "reopenTime",
                 s.rating, s.rating_count AS "ratingCount", s.owner_id AS "ownerId",
-                s.is_approved AS "isApproved", s.status, s.rejected_at AS "rejectedAt", s.created_at AS "createdAt",
+                s.is_approved AS "isApproved", s.status, s.rejected_at AS "rejectedAt", s.rejected_seen_at AS "rejectedSeenAt", s.created_at AS "createdAt",
                 s.description, s.images, s.verification_images AS "verificationImages", s.types, s.gas_pressure AS "gasPressure"
          FROM stations s
          WHERE (s.owner_id = $1 OR (s.phone = $2 AND $2 != ''))

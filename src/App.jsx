@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useCallback, useRef, Suspense, lazy } from "react";
+import React, { useState, useEffect, useMemo, useCallback, useRef, Suspense, lazy, startTransition } from "react";
 import BottomNav from "./components/BottomNav";
 import StationCard from "./components/StationCard";
 import StationCardSkeleton from "./components/StationCardSkeleton";
@@ -82,6 +82,103 @@ import {
   Loader2,
 } from "lucide-react";
 import "./App.css";
+
+// Katta JSON ob'ektlarni localStorage ga yozishni animatsiya va scroll paytidan bo'sh vaqtga o'tkazish
+const pendingStorageTimers = new Map();
+function scheduleIdleStorageWrite(key, data) {
+  if (!key || typeof window === "undefined") return;
+  const prev = pendingStorageTimers.get(key);
+  if (prev) {
+    if (prev.kind === "idle" && typeof window.cancelIdleCallback === "function") {
+      window.cancelIdleCallback(prev.id);
+    } else {
+      clearTimeout(prev.id);
+    }
+    pendingStorageTimers.delete(key);
+  }
+  const writeNow = () => {
+    pendingStorageTimers.delete(key);
+    try {
+      localStorage.setItem(key, JSON.stringify(data));
+    } catch (e) {}
+  };
+  if (typeof window.requestIdleCallback === "function") {
+    const id = window.requestIdleCallback(writeNow, { timeout: 1500 });
+    pendingStorageTimers.set(key, { kind: "idle", id });
+  } else {
+    const id = setTimeout(writeNow, 180);
+    pendingStorageTimers.set(key, { kind: "timeout", id });
+  }
+}
+
+const REJECTED_STATION_TTL_MS = 24 * 60 * 60 * 1000;
+
+function phoneDigitsMatch(phoneA, phoneB) {
+  const digitsA = String(phoneA || "").replace(/\D/g, "");
+  const digitsB = String(phoneB || "").replace(/\D/g, "");
+  if (!digitsA || !digitsB) return false;
+  if (digitsA === digitsB) return true;
+  if (digitsA.length >= 9 && digitsB.length >= 9) {
+    return digitsA.slice(-9) === digitsB.slice(-9);
+  }
+  return false;
+}
+
+function isStationRejectedStatus(st) {
+  if (!st) return false;
+  const explicitApproved =
+    st.isApproved === true || st.is_approved === true || st.status === "approved";
+  return (
+    st.status === "rejected" ||
+    st.isRejected === true ||
+    (Boolean(st.rejectedAt || st.rejected_at) && !explicitApproved)
+  );
+}
+
+function getRejectedSeenStorageMap() {
+  try {
+    const raw = localStorage.getItem("myup_rejected_seen_map");
+    const parsed = raw ? JSON.parse(raw) : {};
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveRejectedSeenStorageMap(map) {
+  try {
+    localStorage.setItem("myup_rejected_seen_map", JSON.stringify(map || {}));
+  } catch {}
+}
+
+function pruneExpiredRejectedStations(list, seenMap = getRejectedSeenStorageMap()) {
+  if (!Array.isArray(list)) return [];
+  const now = Date.now();
+  return list
+    .map((st) => {
+      if (!st || !isStationRejectedStatus(st)) return st;
+      const seenAt =
+        st.rejectedSeenAt ||
+        st.rejected_seen_at ||
+        (st.id && seenMap[st.id]) ||
+        null;
+      return {
+        ...st,
+        status: "rejected",
+        isRejected: true,
+        rejectedSeenAt: seenAt,
+      };
+    })
+    .filter((st) => {
+      if (!st) return false;
+      if (!isStationRejectedStatus(st)) return true;
+      const seenAt = st.rejectedSeenAt || st.rejected_seen_at;
+      if (!seenAt) return true;
+      const seenMs = new Date(seenAt).getTime();
+      if (!Number.isFinite(seenMs)) return true;
+      return now - seenMs < REJECTED_STATION_TTL_MS;
+    });
+}
 
 // Yangi deploy paytida eski chunk 404 yoki vaqtinchalik tarmoq uzilishi bo'lib qolishini oldini oluvchi xavfsiz lazy yuklovchi
 function isDynamicChunkError(err) {
@@ -283,11 +380,37 @@ export default function App() {
     }
   });
 
+  const showSplashRef = useRef(showSplash);
+  showSplashRef.current = showSplash;
+  const deferredSplashCommitsRef = useRef(new Map());
+
+  const runAfterSplashOrTransition = useCallback((taskKey, taskFn) => {
+    if (showSplashRef.current) {
+      deferredSplashCommitsRef.current.set(taskKey, taskFn);
+      return;
+    }
+    startTransition(() => {
+      taskFn();
+    });
+  }, []);
+
   const handleSplashComplete = useCallback(() => {
     try {
       sessionStorage.setItem("myup_splash_v3_shown", "true");
     } catch {}
+    showSplashRef.current = false;
     setShowSplash(false);
+    if (deferredSplashCommitsRef.current.size > 0) {
+      const pendingTasks = Array.from(deferredSplashCommitsRef.current.values());
+      deferredSplashCommitsRef.current.clear();
+      requestAnimationFrame(() => {
+        startTransition(() => {
+          for (const task of pendingTasks) {
+            try { task(); } catch {}
+          }
+        });
+      });
+    }
   }, []);
 
   const [activeTab, setActiveTab] = useState(() => {
@@ -493,7 +616,7 @@ export default function App() {
       if (!u || !u.id) return [];
       const saved = localStorage.getItem(`myup_my_stations_${u.id}`) || localStorage.getItem("myup_my_stations");
       const parsed = saved ? JSON.parse(saved) : [];
-      return Array.isArray(parsed) ? parsed : [];
+      return Array.isArray(parsed) ? pruneExpiredRejectedStations(parsed) : [];
     } catch {
       return [];
     }
@@ -504,6 +627,7 @@ export default function App() {
   const hasCheckedMyStationsRef = useRef(false);
   const skipInitialLoadingSpinnerForUserIdRef = useRef(null);
   const isFetchingMyStationsRef = useRef(false);
+  const markingRejectedSeenIdsRef = useRef(new Set());
   const userRef = useRef(user);
   useEffect(() => {
     userRef.current = user;
@@ -541,7 +665,7 @@ export default function App() {
       setIsMyStationsLoading(false);
       // Agar kutilayotgan mahalliy stansiyalar bo'lsa, ularni ko'rsatib turamiz (foydalanuvchida manzil yo'qolib ketmasligi uchun)
       if (localPending.length > 0) {
-        setMyStations(localPending);
+        setMyStations(pruneExpiredRejectedStations(localPending));
       }
       return;
     }
@@ -563,19 +687,37 @@ export default function App() {
       const res = await api.stations.getMyStations(myStParams);
       if (res && res.success && Array.isArray(res.stations)) {
         const serverStations = res.stations;
+        const seenMap = getRejectedSeenStorageMap();
+        let seenMapUpdated = false;
 
         // Serverdan kelgan rasmiy ro'yxatni mahalliy kutilayotgan stansiyalar bilan xavfsiz birlashtiramiz
         const mergedMap = new Map();
 
-        // 1. Serverdagi rasmiy stansiyalarni qo'shamiz
+        // 1. Serverdagi rasmiy stansiyalarni qo'shamiz va rejectedSeenAt ma'lumotini saqlaymiz
         serverStations.forEach((st) => {
-          if (st && st.id) mergedMap.set(st.id, st);
+          if (!st || !st.id) return;
+          if (isStationRejectedStatus(st)) {
+            const serverSeenAt = st.rejectedSeenAt || st.rejected_seen_at || null;
+            if (serverSeenAt && seenMap[st.id] !== serverSeenAt) {
+              seenMap[st.id] = serverSeenAt;
+              seenMapUpdated = true;
+            }
+          } else if (seenMap[st.id]) {
+            delete seenMap[st.id];
+            seenMapUpdated = true;
+          }
+          mergedMap.set(st.id, st);
         });
+        if (seenMapUpdated) {
+          saveRejectedSeenStorageMap(seenMap);
+        }
 
-        // 2. Mahalliy xotiradagi kutilayotgan stansiyalarni tekshiramiz (faqat shu foydalanuvchiga tegishli bo'lsa)
+        // 2. Mahalliy xotiradagi faqat hali serverga yetib bormagan (st_user_...) stansiyalarni tekshiramiz
+        // Server UUID ga ega bo'lgan manzillar serverda o'chirilgan yoki muddati tugagan bo'lsa qayta tiklanmaydi
         const currentPhoneDigits = String(currentUser.phoneNumber || currentUser.phone || "").replace(/\D/g, "");
         const isOwnedCandidate = (cand) => {
           if (!cand || !cand.id) return false;
+          if (!String(cand.id).startsWith("st_user_")) return false;
           if (cand.ownerId && currentUser.id && cand.ownerId !== currentUser.id && !String(cand.ownerId).startsWith("usr_")) {
             return false;
           }
@@ -583,15 +725,14 @@ export default function App() {
             return false;
           }
           if (!cand.ownerId && !cand.createdBy && currentPhoneDigits) {
-            const cDigits = String(cand.phone || "").replace(/\D/g, "");
-            if (cDigits && cDigits !== currentPhoneDigits) return false;
+            if (!phoneDigitsMatch(cand.phone, currentPhoneDigits)) return false;
           }
           return true;
         };
 
         const allCandidates = [
           ...localPending.filter(isOwnedCandidate),
-          ...currentList.filter((s) => isOwnedCandidate(s) && (s.status === 'pending' || s.isApproved === false || s.is_approved === false))
+          ...currentList.filter((s) => isOwnedCandidate(s) && !isStationRejectedStatus(s) && (s.status === 'pending' || s.isApproved === false || s.is_approved === false))
         ];
 
         const nextPendingList = [];
@@ -599,7 +740,7 @@ export default function App() {
           if (!cand || !cand.id) continue;
           if (mergedMap.has(cand.id)) {
             const serverItem = mergedMap.get(cand.id);
-            if (serverItem.status === 'pending' || (!serverItem.isApproved && serverItem.status !== 'rejected')) {
+            if (!isStationRejectedStatus(serverItem) && (serverItem.status === 'pending' || serverItem.isApproved === false || serverItem.is_approved === false)) {
               if (!nextPendingList.some((p) => p.id === cand.id)) nextPendingList.push(cand);
             }
           } else {
@@ -613,18 +754,16 @@ export default function App() {
           }
         }
 
-        try {
-          localStorage.setItem("myup_pending_stations", JSON.stringify(nextPendingList));
-        } catch (e) {}
+        scheduleIdleStorageWrite("myup_pending_stations", nextPendingList);
 
-        const finalStations = Array.from(mergedMap.values());
-        setMyStations(finalStations);
-        try {
-          localStorage.setItem("myup_my_stations", JSON.stringify(finalStations));
-          if (currentUser?.id) {
-            localStorage.setItem(`myup_my_stations_${currentUser.id}`, JSON.stringify(finalStations));
-          }
-        } catch (e) {}
+        const finalStations = pruneExpiredRejectedStations(Array.from(mergedMap.values()), seenMap);
+        runAfterSplashOrTransition("myStations", () => {
+          setMyStations(finalStations);
+        });
+        scheduleIdleStorageWrite("myup_my_stations", finalStations);
+        if (currentUser?.id) {
+          scheduleIdleStorageWrite(`myup_my_stations_${currentUser.id}`, finalStations);
+        }
 
         if (finalStations.length > 0) {
           setUser((prev) => {
@@ -658,6 +797,7 @@ export default function App() {
   // Foydalanuvchi hisobi o'zgarganda (login, hisob almashtirish, logout) shahobchalarni faqat ushbu hisobga moslash
   useEffect(() => {
     hasCheckedMyStationsRef.current = false;
+    markingRejectedSeenIdsRef.current.clear();
     if (!user?.id) {
       setMyStations([]);
       setIsMyStationsLoading(false);
@@ -668,7 +808,7 @@ export default function App() {
       if (userSaved) {
         const parsed = JSON.parse(userSaved);
         if (Array.isArray(parsed) && parsed.length > 0) {
-          setMyStations(parsed);
+          setMyStations(pruneExpiredRejectedStations(parsed));
         }
       }
     } catch {}
@@ -696,9 +836,21 @@ export default function App() {
     }
   }, [activeTab, syncMyStations]);
 
-  // Profil bo'limi ochiq turganda serverdagi o'zgarishlarni (admin tasdiqlashini) fonda avtomatik tekshirib turish
+  const hasPendingMyStation = useMemo(() => {
+    return myStations.some((s) => {
+      if (!s || isStationRejectedStatus(s)) return false;
+      return (
+        s.status === "pending" ||
+        s.isApproved === false ||
+        s.is_approved === false ||
+        String(s.id).startsWith("st_user_")
+      );
+    });
+  }, [myStations]);
+
+  // Profil bo'limi ochiq turganda yoki kutilayotgan manzil bor paytda serverdagi o'zgarishlarni (tasdiqlash / rad etish) fonda avtomatik tekshirib turish
   useEffect(() => {
-    if (activeTab !== "my" || !user?.id) return;
+    if (!user?.id || (activeTab !== "my" && !hasPendingMyStation)) return;
 
     const interval = setInterval(() => {
       if (typeof document !== "undefined" && document.visibilityState === "visible") {
@@ -707,7 +859,7 @@ export default function App() {
     }, 12000);
 
     return () => clearInterval(interval);
-  }, [activeTab, user?.id, syncMyStations]);
+  }, [activeTab, hasPendingMyStation, user?.id, syncMyStations]);
 
   // Foydalanuvchi hisobi va profilini PostgreSQL bazasidan sinxronlash (faqat ilova ochilganda bir marta)
   useEffect(() => {
@@ -942,13 +1094,16 @@ export default function App() {
         ?.getAll({ userId: userId || "", phone: userPhone })
         .then((res) => {
           if (res.success && Array.isArray(res.notifications)) {
-            const userPhoneDigits = userPhone.replace(/\D/g, "");
-            const myUnread = res.notifications.filter((n) => {
-              const nPhoneDigits = (n.userPhone || n.phone || "").replace(/\D/g, "");
-              const hasOwnerMeta = Boolean(n.userId || nPhoneDigits);
-              const isMine = !hasOwnerMeta || (userId && n.userId === userId) || (userPhoneDigits && nPhoneDigits === userPhoneDigits);
-              return isMine && !n.isRead && !n.readAt;
+            const myAllNotifications = res.notifications.filter((n) => {
+              const nPhoneRaw = n.userPhone || n.phone || "";
+              const hasOwnerMeta = Boolean(n.userId || nPhoneRaw.replace(/\D/g, ""));
+              return (
+                !hasOwnerMeta ||
+                (userId && n.userId === userId) ||
+                phoneDigitsMatch(userPhone, nPhoneRaw)
+              );
             });
+            const myUnread = myAllNotifications.filter((n) => !n.isRead && !n.readAt);
             const count = myUnread.length;
             setUnreadNotifCount(count);
             setHasUnreadNotification(count > 0);
@@ -968,6 +1123,20 @@ export default function App() {
               shownApprovedNotifIdsRef.current.add(newToastItem.id);
               setLiveApprovedToast(newToastItem);
               syncMyStations(false);
+            } else {
+              const hasUnsyncedDecision = myAllNotifications.some((n) => {
+                if (!n.stationId) return false;
+                const localSt = (myStationsRef.current || []).find((s) => String(s.id) === String(n.stationId));
+                if (!localSt) return false;
+                if (n.type === 'station_rejected') return !isStationRejectedStatus(localSt);
+                if (n.type === 'station_approved') {
+                  return !(localSt.isApproved === true || localSt.is_approved === true || localSt.status === 'approved');
+                }
+                return false;
+              });
+              if (hasUnsyncedDecision) {
+                syncMyStations(false);
+              }
             }
           }
         })
@@ -1786,7 +1955,7 @@ export default function App() {
     if (!station || !station.id) return;
 
     const stId = String(station.id);
-    const isRejected = station.status === 'rejected' || station.isRejected === true;
+    const isRejected = isStationRejectedStatus(station);
     const isPending = !isRejected && (
       station.status === 'pending' ||
       station.isApproved === false ||
@@ -1999,18 +2168,20 @@ export default function App() {
     api.ads.getActive()
       .then((res) => {
         if (isMounted && res.success && Array.isArray(res.ads) && res.ads.length > 0) {
-          setActiveAds(res.ads);
-          try {
-            localStorage.setItem("myup_cached_ads", JSON.stringify(res.ads));
-          } catch (e) {}
+          runAfterSplashOrTransition("activeAds", () => {
+            setActiveAds(res.ads);
+          });
+          scheduleIdleStorageWrite("myup_cached_ads", res.ads);
         }
       })
       .catch((err) => {
         console.warn("Reklamalarni olishda xato:", err.message);
-        setActiveAds((prev) => (Array.isArray(prev) && prev.length > 0 ? prev : (DEFAULT_ACTIVE_ADS || [])));
+        runAfterSplashOrTransition("activeAds", () => {
+          setActiveAds((prev) => (Array.isArray(prev) && prev.length > 0 ? prev : (DEFAULT_ACTIVE_ADS || [])));
+        });
       });
     return () => { isMounted = false; };
-  }, []);
+  }, [runAfterSplashOrTransition]);
 
   // 1-YO'L & 2-YO'L: Super Admin uchun Jonli Trafik (BroadcastChannel + Backend)
   useEffect(() => {
@@ -2085,8 +2256,12 @@ export default function App() {
     };
   }, []);
 
+  const lastStationSyncAtRef = useRef(0);
+
   // PostgreSQL (Backend) dan barcha tasdiqlangan shahobchalarni yuklab olish
   const loadStationsFromDb = useCallback(async (customCoords = null) => {
+    lastStationSyncAtRef.current = Date.now();
+    let handledLoadingFinish = false;
     setIsStationsLoading(true);
     try {
       const activeCoords = customCoords || userCoordsRef.current || userCoords;
@@ -2116,51 +2291,67 @@ export default function App() {
           s.isApproved !== false && 
           s.is_approved !== false
         );
-        setStations(approvedStations);
-        try {
-          localStorage.setItem("myup_cached_stations", JSON.stringify(approvedStations));
-        } catch (e) {}
-
         const dbStationIds = new Set(approvedStations.map((s) => s.id));
-
-        // Sevimlilar ro'yxatidan bazadan o'chirilgan shahobchalarni tozalash
-        setFavorites((prevFavs) => {
-          if (!Array.isArray(prevFavs)) return [];
-          const validFavs = prevFavs.filter((id) => dbStationIds.has(id));
-          if (validFavs.length !== prevFavs.length) {
-            try {
-              localStorage.setItem("myup_favorites", JSON.stringify(validFavs));
-            } catch (e) {}
-          }
-          return validFavs;
+        handledLoadingFinish = true;
+        runAfterSplashOrTransition("stations", () => {
+          setStations(approvedStations);
+          // Sevimlilar ro'yxatidan bazadan o'chirilgan shahobchalarni tozalash
+          setFavorites((prevFavs) => {
+            if (!Array.isArray(prevFavs)) return [];
+            const validFavs = prevFavs.filter((id) => dbStationIds.has(id));
+            if (validFavs.length !== prevFavs.length) {
+              scheduleIdleStorageWrite("myup_favorites", validFavs);
+            }
+            return validFavs;
+          });
+          setIsStationsLoading(false);
         });
+        scheduleIdleStorageWrite("myup_cached_stations", approvedStations);
       }
     } catch (err) {
       console.warn("Shahobchalarni bazadan yuklashda xato:", err.message);
       // Faqatgina xotirada hech qanday manzil bo'lmagandagina keshdan yuklaymiz
-      setStations((prev) => {
-        if (Array.isArray(prev) && prev.length > 0) return prev;
-        try {
-          const cached = localStorage.getItem("myup_cached_stations");
-          if (cached) {
-            const parsed = JSON.parse(cached);
-            if (Array.isArray(parsed) && parsed.length > 0) {
-              return parsed;
+      handledLoadingFinish = true;
+      runAfterSplashOrTransition("stationsFallback", () => {
+        setStations((prev) => {
+          if (Array.isArray(prev) && prev.length > 0) return prev;
+          try {
+            const cached = localStorage.getItem("myup_cached_stations");
+            if (cached) {
+              const parsed = JSON.parse(cached);
+              if (Array.isArray(parsed) && parsed.length > 0) {
+                return parsed;
+              }
             }
-          }
-        } catch (e) {}
-        return [];
+          } catch (e) {}
+          return [];
+        });
+        setIsStationsLoading(false);
       });
     } finally {
-      setIsStationsLoading(false);
+      if (!handledLoadingFinish) {
+        runAfterSplashOrTransition("stationsLoadingDone", () => {
+          setIsStationsLoading(false);
+        });
+      }
     }
-  }, [user?.id, user?.phoneNumber, user?.phone]);
+  }, [user?.id, user?.phoneNumber, user?.phone, runAfterSplashOrTransition]);
 
   useEffect(() => {
     loadStationsFromDb();
     syncMyStations(false);
 
-    const handleSync = () => {
+    const handleSync = (event) => {
+      if (event?.type === "visibilitychange" && document.visibilityState !== "visible") {
+        return;
+      }
+      if (navigator.onLine === false) {
+        return;
+      }
+      const cooldownMs = event?.type === "online" ? 5000 : 60000;
+      if (Date.now() - lastStationSyncAtRef.current < cooldownMs) {
+        return;
+      }
       loadStationsFromDb();
       syncMyStations(false);
     };
@@ -2186,16 +2377,12 @@ export default function App() {
     };
   }, [loadStationsFromDb, syncMyStations]);
 
-  // myStations o'zgarganda foydalanuvchi hisobi bo'yicha localStorage ga saqlash
+  // myStations o'zgarganda foydalanuvchi hisobi bo'yicha localStorage ga bo'sh vaqtda saqlash
   useEffect(() => {
-    try {
-      if (user?.id) {
-        localStorage.setItem(`myup_my_stations_${user.id}`, JSON.stringify(myStations));
-      }
-      localStorage.setItem("myup_my_stations", JSON.stringify(myStations));
-    } catch (e) {
-      console.error(e);
+    if (user?.id) {
+      scheduleIdleStorageWrite(`myup_my_stations_${user.id}`, myStations);
     }
+    scheduleIdleStorageWrite("myup_my_stations", myStations);
   }, [myStations, user?.id]);
 
   // Super Admin reklamalarini tartiblash (1-joylangan reklama, 2-joylangan va h.k. tartibida):
@@ -2302,13 +2489,168 @@ export default function App() {
 
   const handleSelectStation = useCallback((st) => {
     if (!st) return;
-    const isApproved = st.isApproved === true || st.is_approved === true || st.status === 'approved';
-    if (!isApproved) {
+    const isRejected = isStationRejectedStatus(st);
+    const isApproved = !isRejected && (st.isApproved === true || st.is_approved === true || st.status === 'approved');
+    if (isRejected || !isApproved) {
       setPendingInspectionModalStation(st);
     } else {
       setDetailStation(st);
     }
   }, []);
+
+  // Rad etilgan manzilni foydalanuvchi ko'rgan vaqtini qayd etish (ko'rgandan keyin 24 soat o'tgach o'chishi uchun)
+  useEffect(() => {
+    if (!user?.id) return;
+
+    const isProfileLocationsVisible =
+      activeTab === "my" &&
+      !showNotificationsPage &&
+      !showProfileDetail &&
+      !showSettingsModal &&
+      !selectedManageStationId;
+
+    const visibleRejected = [];
+    if (isProfileLocationsVisible) {
+      for (const st of myStations) {
+        if (isStationRejectedStatus(st)) {
+          visibleRejected.push(st);
+        }
+      }
+    }
+    if (
+      pendingInspectionModalStation &&
+      isStationRejectedStatus(pendingInspectionModalStation) &&
+      !visibleRejected.some((s) => s.id === pendingInspectionModalStation.id)
+    ) {
+      visibleRejected.push(pendingInspectionModalStation);
+    }
+
+    if (visibleRejected.length === 0) return;
+
+    const seenMap = getRejectedSeenStorageMap();
+    const unseenStations = visibleRejected.filter((st) => {
+      const seenAt = st.rejectedSeenAt || st.rejected_seen_at || (st.id && seenMap[st.id]);
+      return !seenAt;
+    });
+
+    if (unseenStations.length === 0) return;
+
+    const nowIso = new Date().toISOString();
+    const unseenIds = unseenStations.map((st) => st.id).filter(Boolean);
+    const idsToCallServer = unseenIds.filter((id) => !markingRejectedSeenIdsRef.current.has(id));
+    if (idsToCallServer.length === 0) return;
+
+    idsToCallServer.forEach((id) => markingRejectedSeenIdsRef.current.add(id));
+
+    let mapChanged = false;
+    unseenIds.forEach((id) => {
+      if (!seenMap[id]) {
+        seenMap[id] = nowIso;
+        mapChanged = true;
+      }
+    });
+    if (mapChanged) {
+      saveRejectedSeenStorageMap(seenMap);
+    }
+
+    setMyStations((prev) =>
+      prev.map((st) =>
+        unseenIds.includes(st.id) && !(st.rejectedSeenAt || st.rejected_seen_at)
+          ? { ...st, status: "rejected", isRejected: true, rejectedSeenAt: seenMap[st.id] || nowIso }
+          : st
+      )
+    );
+    setPendingInspectionModalStation((prev) =>
+      prev && unseenIds.includes(prev.id) && !(prev.rejectedSeenAt || prev.rejected_seen_at)
+        ? { ...prev, status: "rejected", isRejected: true, rejectedSeenAt: seenMap[prev.id] || nowIso }
+        : prev
+    );
+
+    const phoneVal = user.phoneNumber || user.phone || "";
+    api.stations
+      ?.markRejectedSeen({
+        stationIds: idsToCallServer,
+        userId: user.id,
+        phone: phoneVal,
+      })
+      .then((res) => {
+        if (res?.success && Array.isArray(res.stations) && res.stations.length > 0) {
+          const latestMap = getRejectedSeenStorageMap();
+          const serverSeenById = new Map();
+          res.stations.forEach((row) => {
+            if (row?.id && row?.rejectedSeenAt) {
+              latestMap[row.id] = row.rejectedSeenAt;
+              serverSeenById.set(row.id, row.rejectedSeenAt);
+            }
+          });
+          if (serverSeenById.size > 0) {
+            saveRejectedSeenStorageMap(latestMap);
+            setMyStations((prev) =>
+              prev.map((st) =>
+                serverSeenById.has(st.id)
+                  ? { ...st, status: "rejected", isRejected: true, rejectedSeenAt: serverSeenById.get(st.id) }
+                  : st
+              )
+            );
+            setPendingInspectionModalStation((prev) =>
+              prev && serverSeenById.has(prev.id)
+                ? { ...prev, status: "rejected", isRejected: true, rejectedSeenAt: serverSeenById.get(prev.id) }
+                : prev
+            );
+          }
+        }
+      })
+      .catch(() => {
+        idsToCallServer.forEach((id) => markingRejectedSeenIdsRef.current.delete(id));
+      });
+  }, [
+    user?.id,
+    user?.phone,
+    user?.phoneNumber,
+    activeTab,
+    showNotificationsPage,
+    showProfileDetail,
+    showSettingsModal,
+    selectedManageStationId,
+    pendingInspectionModalStation,
+    myStations,
+  ]);
+
+  // Ko'rilganidan 24 soat o'tgan rad etilgan manzillarni profildan avtomatik o'chirish
+  const hasRejectedMyStation = useMemo(
+    () => myStations.some(isStationRejectedStatus),
+    [myStations]
+  );
+
+  useEffect(() => {
+    if (!hasRejectedMyStation) return;
+
+    const cleanupExpiredRejected = () => {
+      const seenMap = getRejectedSeenStorageMap();
+      setMyStations((prev) => {
+        const next = pruneExpiredRejectedStations(prev, seenMap);
+        if (next.length !== prev.length) {
+          const remainingIds = new Set(next.map((s) => s.id));
+          prev.forEach((s) => {
+            if (!remainingIds.has(s.id) && s?.id) {
+              delete seenMap[s.id];
+            }
+          });
+          saveRejectedSeenStorageMap(seenMap);
+          setPendingInspectionModalStation((modalSt) =>
+            modalSt && !remainingIds.has(modalSt.id) ? null : modalSt
+          );
+          syncMyStations(false);
+          return next;
+        }
+        return prev;
+      });
+    };
+
+    cleanupExpiredRejected();
+    const interval = setInterval(cleanupExpiredRejected, 60000);
+    return () => clearInterval(interval);
+  }, [hasRejectedMyStation, syncMyStations]);
 
   useEffect(() => {
     closeAllModalsRef.current = () => {
@@ -2832,13 +3174,13 @@ export default function App() {
     } catch (e) {}
   };
 
-  const handleToggleFavorite = (stationId) => {
-    if (favorites.includes(stationId)) {
-      setFavorites(favorites.filter((id) => id !== stationId));
-    } else {
-      setFavorites([...favorites, stationId]);
-    }
-  };
+  const handleToggleFavorite = useCallback((stationId) => {
+    setFavorites((prev) =>
+      prev.includes(stationId)
+        ? prev.filter((id) => id !== stationId)
+        : [...prev, stationId]
+    );
+  }, []);
 
   const handleLogout = () => {
     if (user?.id) {
@@ -2854,6 +3196,8 @@ export default function App() {
     localStorage.removeItem("myup_incoming_notifications");
     localStorage.removeItem("myup_notif_unread");
     localStorage.removeItem("myup_notif_unread_count");
+    localStorage.removeItem("myup_rejected_seen_map");
+    markingRejectedSeenIdsRef.current.clear();
     setUser(null);
     setMyStations([]);
     setUnreadNotifCount(0);
@@ -2894,9 +3238,9 @@ export default function App() {
     setMyStations((prev) => prev.map(updateFn));
   };
 
-  const handleNavigate = (station) => {
+  const handleNavigate = useCallback((station) => {
     setNavigationTarget(station);
-  };
+  }, []);
 
   // Shahobcha saqlash / tahrirlash (PostgreSQL ga to'g'ridan-to'g'ri saqlash)
   const handleSaveStation = async (station) => {
@@ -3959,12 +4303,30 @@ export default function App() {
     mobileScrollTrackerRef.current.upAccum = 0;
     mobileScrollTrackerRef.current.lastTouchY = null;
 
+    let currentNavHidden = false;
+    let currentHeaderCompact = Boolean(isMobile() && activeTab !== "map" && startY > 42);
+
+    const commitNavHidden = (next) => {
+      if (currentNavHidden === next) return;
+      currentNavHidden = next;
+      setIsMobileBottomNavHidden(next);
+    };
+
+    const commitHeaderCompact = (next) => {
+      if (currentHeaderCompact === next) return;
+      currentHeaderCompact = next;
+      setIsMobileHeaderCompact(next);
+    };
+
     // Tab o'zgarganda yoki modal ochilganda pastki menyu ko'rinib tursin
     setIsMobileBottomNavHidden(false);
-    setIsMobileHeaderCompact(isMobile() && activeTab !== "map" && startY > 42);
+    setIsMobileHeaderCompact(currentHeaderCompact);
 
     const lastYByTarget = new WeakMap();
     let docLastY = startY;
+    let elementTicking = false;
+    let pendingScrollEl = null;
+    let touchTicking = false;
 
     const isIgnoredTarget = (target) => {
       if (!target || target === document || target === window || target === document.documentElement || target === document.body) {
@@ -3981,16 +4343,16 @@ export default function App() {
     const evaluateVerticalScroll = (y, prevY, maxScroll) => {
       // 1-video 5-telefon uslubi: pastga aylantirganda header silliq ixchamlashadi (hysteresis bilan)
       if (y > 42) {
-        setIsMobileHeaderCompact(true);
+        commitHeaderCompact(true);
       } else if (y < 14) {
-        setIsMobileHeaderCompact(false);
+        commitHeaderCompact(false);
       }
 
       // Tepada turganda har doim ko'rinsin
       if (y <= 18) {
         mobileScrollTrackerRef.current.downAccum = 0;
         mobileScrollTrackerRef.current.upAccum = 0;
-        setIsMobileBottomNavHidden(false);
+        commitNavHidden(false);
         return;
       }
 
@@ -4003,7 +4365,7 @@ export default function App() {
         tracker.upAccum = 0;
         tracker.downAccum += step;
         if (tracker.downAccum >= 5 && y > 22) {
-          setIsMobileBottomNavHidden(true);
+          commitNavHidden(true);
         }
       } else {
         // Pastki chetdagi kichik iOS/Android rezina sakrashini e'tiborsiz qoldiramiz,
@@ -4013,16 +4375,16 @@ export default function App() {
         tracker.upAccum += upStep;
         const isTinyBottomBounce = maxScroll > 20 && prevY >= maxScroll - 2 && tracker.upAccum < 10;
         if (!isTinyBottomBounce && tracker.upAccum >= 2) {
-          setIsMobileBottomNavHidden(false);
+          commitNavHidden(false);
         }
       }
     };
 
     const handleScroll = (event) => {
       if (!isMobile() || activeTab === "map" || hasModalOpen) {
-        setIsMobileBottomNavHidden(false);
+        commitNavHidden(false);
         if (!isMobile() || activeTab === "map") {
-          setIsMobileHeaderCompact(false);
+          commitHeaderCompact(false);
         }
         return;
       }
@@ -4053,11 +4415,20 @@ export default function App() {
           docLastY = y;
         });
       } else if (typeof rawTarget.scrollTop === "number" && rawTarget.scrollHeight > rawTarget.clientHeight + 4) {
-        const prevY = lastYByTarget.get(rawTarget) ?? rawTarget.scrollTop;
-        const y = Math.max(0, rawTarget.scrollTop);
-        const maxScroll = Math.max(0, rawTarget.scrollHeight - rawTarget.clientHeight);
-        evaluateVerticalScroll(y, prevY, maxScroll);
-        lastYByTarget.set(rawTarget, y);
+        pendingScrollEl = rawTarget;
+        if (elementTicking) return;
+        elementTicking = true;
+        window.requestAnimationFrame(() => {
+          elementTicking = false;
+          const el = pendingScrollEl;
+          pendingScrollEl = null;
+          if (!el || !isMobile() || activeTab === "map") return;
+          const prevY = lastYByTarget.get(el) ?? el.scrollTop;
+          const y = Math.max(0, el.scrollTop);
+          const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
+          evaluateVerticalScroll(y, prevY, maxScroll);
+          lastYByTarget.set(el, y);
+        });
       }
     };
 
@@ -4071,8 +4442,8 @@ export default function App() {
 
     const handleTouchMove = (e) => {
       if (!isMobile() || activeTab === "map" || hasModalOpen) return;
-      if (isIgnoredTarget(e.target)) return;
       if (!e.touches || e.touches.length !== 1) return;
+      if (isIgnoredTarget(e.target)) return;
       const curTouchY = e.touches[0].clientY;
       const prevTouchY = mobileScrollTrackerRef.current.lastTouchY;
       if (prevTouchY === null) {
@@ -4080,19 +4451,25 @@ export default function App() {
         return;
       }
       const touchDelta = curTouchY - prevTouchY;
-      // Barmoq ozgina pastga surilsa (sahifa tepaga chiqsa >= 3px): menyu darhol sakin chiqib keladi
-      if (touchDelta >= 3) {
-        mobileScrollTrackerRef.current.downAccum = 0;
-        setIsMobileBottomNavHidden(false);
-        mobileScrollTrackerRef.current.lastTouchY = curTouchY;
-      } else if (touchDelta <= -6) {
-        // Barmoq tepaga surilsa (sahifa pastga tushsa): menyu sekin pastga yashirina boshlaydi
-        const y = getDocScrollY();
-        if (y > 20) {
-          setIsMobileBottomNavHidden(true);
+      if (Math.abs(touchDelta) < 3) return;
+      mobileScrollTrackerRef.current.lastTouchY = curTouchY;
+      if (touchTicking) return;
+      touchTicking = true;
+      window.requestAnimationFrame(() => {
+        touchTicking = false;
+        if (!isMobile() || activeTab === "map" || hasModalOpen) return;
+        // Barmoq ozgina pastga surilsa (sahifa tepaga chiqsa >= 3px): menyu darhol sakin chiqib keladi
+        if (touchDelta >= 3) {
+          mobileScrollTrackerRef.current.downAccum = 0;
+          commitNavHidden(false);
+        } else if (touchDelta <= -6) {
+          // Barmoq tepaga surilsa (sahifa pastga tushsa): menyu sekin pastga yashirina boshlaydi
+          const y = getDocScrollY();
+          if (y > 20) {
+            commitNavHidden(true);
+          }
         }
-        mobileScrollTrackerRef.current.lastTouchY = curTouchY;
-      }
+      });
     };
 
     const handleTouchEnd = () => {
@@ -4133,7 +4510,7 @@ export default function App() {
 
   // Mobil ko'rinishda boshqa kartochkalarning (bannerlar, servislar, qo'llanma) silliq chiqish animatsiyasi
   useEffect(() => {
-    if (typeof window === "undefined") return;
+    if (typeof window === "undefined" || showSplash) return;
 
     const CARD_SELECTOR =
       ".mobile-map-find-banner, .mobile-ad-banner, .home-download-app-card, .service-card-item, .services-hero-banner, .services-partner-card, .guide-card-block";
@@ -4177,21 +4554,37 @@ export default function App() {
 
     if (pendingNodes.length === 0) return;
 
+    let remainingPending = pendingNodes.length;
+    let safetyRafId = null;
+    let observer = null;
+
+    const cleanupListeners = () => {
+      observer?.disconnect();
+      if (safetyRafId !== null) {
+        window.cancelAnimationFrame(safetyRafId);
+        safetyRafId = null;
+      }
+      window.removeEventListener("scroll", handleSafetyReveal);
+    };
+
     const revealElement = (el) => {
       if (!el || el.dataset.scrollAnimDone === "1") return;
       el.classList.remove("mobile-scroll-card-pending");
       el.classList.add("mobile-scroll-card-enter");
       el.dataset.scrollAnimDone = "1";
+      remainingPending -= 1;
+      observer?.unobserve(el);
+      if (remainingPending <= 0) {
+        cleanupListeners();
+      }
     };
 
-    let observer = null;
     if (typeof IntersectionObserver !== "undefined") {
       observer = new IntersectionObserver(
         (entries) => {
           entries.forEach((entry) => {
             if (entry.isIntersecting || entry.boundingClientRect.top < (window.innerHeight || 800) + 32) {
               revealElement(entry.target);
-              observer?.unobserve(entry.target);
             }
           });
         },
@@ -4205,23 +4598,26 @@ export default function App() {
       pendingNodes.forEach(revealElement);
     }
 
-    const handleSafetyReveal = () => {
-      const vh = window.innerHeight || 800;
-      pendingNodes.forEach((el) => {
-        if (el.dataset.scrollAnimDone === "1") return;
-        const r = el.getBoundingClientRect();
-        if (r.top < vh + 32) {
-          revealElement(el);
-          observer?.unobserve(el);
+    function handleSafetyReveal() {
+      if (remainingPending <= 0 || safetyRafId !== null) return;
+      safetyRafId = window.requestAnimationFrame(() => {
+        safetyRafId = null;
+        const vh = window.innerHeight || 800;
+        for (let i = 0; i < pendingNodes.length; i++) {
+          const el = pendingNodes[i];
+          if (el.dataset.scrollAnimDone === "1") continue;
+          const r = el.getBoundingClientRect();
+          if (r.top < vh + 32) {
+            revealElement(el);
+          }
         }
       });
-    };
+    }
 
-    window.addEventListener("scroll", handleSafetyReveal, { passive: true });
-    return () => {
-      observer?.disconnect();
-      window.removeEventListener("scroll", handleSafetyReveal);
-    };
+    if (remainingPending > 0) {
+      window.addEventListener("scroll", handleSafetyReveal, { passive: true });
+    }
+    return cleanupListeners;
   }, [
     activeTab,
     displayedStations.length,
@@ -4233,12 +4629,13 @@ export default function App() {
     showNotificationsPage,
     showProfileDetail,
     isStationsLoading,
+    showSplash,
   ]);
 
   // Mobil "Asosiy" bo'limida stansiya kartochkalari uchun 60 FPS scroll fokus (depth/scale) animatsiyasi
   // Faqat telefon (<= 768px) ko'rinishida ishlaydi, kompyuter ko'rinishiga ta'sir qilmaydi
   useEffect(() => {
-    if (typeof window === "undefined") return;
+    if (typeof window === "undefined" || showSplash) return;
 
     const clearFocusStyles = () => {
       const allCards = document.querySelectorAll(".dark-theme-home .station-list .custom-station-card");
@@ -4259,6 +4656,7 @@ export default function App() {
     }
 
     let rafId = null;
+    const focusCache = new WeakMap();
     const updateStationCardFocus = () => {
       rafId = null;
       if (window.innerWidth > 768) {
@@ -4274,9 +4672,13 @@ export default function App() {
       if (cards.length === 0) return;
 
       if (cards.length === 1) {
-        cards[0].style.setProperty("--focus-scale", "1");
-        cards[0].style.setProperty("--focus-opacity", "1");
-        cards[0].classList.add("is-scroll-focused");
+        const prevSingle = focusCache.get(cards[0]);
+        if (!prevSingle || prevSingle.scale !== "1" || prevSingle.opacity !== "1" || !prevSingle.focused) {
+          cards[0].style.setProperty("--focus-scale", "1");
+          cards[0].style.setProperty("--focus-opacity", "1");
+          cards[0].classList.add("is-scroll-focused");
+          focusCache.set(cards[0], { scale: "1", opacity: "1", focused: true });
+        }
         return;
       }
 
@@ -4298,6 +4700,11 @@ export default function App() {
       for (let i = 0; i < cards.length; i++) {
         const el = cards[i];
         const rect = el.getBoundingClientRect();
+        // Ekrandan uzoqdagi kartalar uchun hisobni soddalashtirish
+        if (rect.bottom < -spread || rect.top > viewportH + spread) {
+          metrics.push({ el, scale: 0.948, opacity: 0.82, focusFactor: 0 });
+          continue;
+        }
         const cardCenterY = rect.top + rect.height / 2;
         const dist = Math.abs(cardCenterY - focusCenterY);
         const ratio = Math.min(1, dist / spread);
@@ -4313,15 +4720,29 @@ export default function App() {
         }
       }
 
-      // 2-bosqich: faqat GPU custom property va fokus klassini yozish
+      // 2-bosqich: faqat qiymati o'zgargan kartalarga GPU custom property yozish
       for (let i = 0; i < metrics.length; i++) {
         const { el, scale, opacity, focusFactor } = metrics[i];
-        el.style.setProperty("--focus-scale", scale.toFixed(4));
-        el.style.setProperty("--focus-opacity", opacity.toFixed(3));
-        if (el === closestCard && focusFactor >= 0.52) {
-          el.classList.add("is-scroll-focused");
-        } else {
-          el.classList.remove("is-scroll-focused");
+        const scaleStr = scale.toFixed(4);
+        const opacityStr = opacity.toFixed(3);
+        const shouldFocus = el === closestCard && focusFactor >= 0.52;
+        const prev = focusCache.get(el);
+
+        if (!prev || prev.scale !== scaleStr) {
+          el.style.setProperty("--focus-scale", scaleStr);
+        }
+        if (!prev || prev.opacity !== opacityStr) {
+          el.style.setProperty("--focus-opacity", opacityStr);
+        }
+        if (!prev || prev.focused !== shouldFocus) {
+          if (shouldFocus) {
+            el.classList.add("is-scroll-focused");
+          } else {
+            el.classList.remove("is-scroll-focused");
+          }
+        }
+        if (!prev || prev.scale !== scaleStr || prev.opacity !== opacityStr || prev.focused !== shouldFocus) {
+          focusCache.set(el, { scale: scaleStr, opacity: opacityStr, focused: shouldFocus });
         }
       }
     };
@@ -4353,6 +4774,7 @@ export default function App() {
     isGpsActive,
     isLocating,
     isGpsDismissed,
+    showSplash,
   ]);
 
   if (navigationTarget) {
@@ -4427,7 +4849,6 @@ export default function App() {
               zIndex: 999999,
               cursor: "pointer",
               animation: "slideDown 0.35s ease-out",
-              backdropFilter: "blur(12px)",
             }}
           >
             <div style={{
@@ -4795,6 +5216,8 @@ export default function App() {
                       src="/map-preview.webp"
                       alt="Xaritadan topish"
                       className="mobile-map-banner-img"
+                      loading="lazy"
+                      decoding="async"
                     />
                   </picture>
                   <div className="mobile-map-banner-overlay">
@@ -4965,6 +5388,8 @@ export default function App() {
                             src="/ax-app-icon-3d.jpg?v=20261129"
                             alt="AX-Map Ilova"
                             className="home-download-card-icon"
+                            loading="lazy"
+                            decoding="async"
                           />
                           <div className="home-download-card-info">
                             <span className="home-download-card-title">Rasmiy mobil ilova</span>
@@ -6291,7 +6716,7 @@ export default function App() {
                             ) : (
                               <div className="my-stations-list mt-2">
                                 {myStations.map((st) => {
-                                  const isRejected = st.status === 'rejected' || st.isRejected === true;
+                                  const isRejected = isStationRejectedStatus(st);
                                   const isPending = !isRejected && (st.status === 'pending' || st.isApproved === false || st.is_approved === false || String(st.id).startsWith("st_user_"));
                                   const isApproved = !isPending && !isRejected && (st.isApproved === true || st.is_approved === true || st.status === 'approved');
                                   return (
@@ -6319,7 +6744,7 @@ export default function App() {
                                                 border: '1px solid rgba(239, 68, 68, 0.35)',
                                                 color: '#ef4444',
                                               }}>
-                                                <X size={11} /> Rad etildi (24s ichida o'chadi)
+                                                <X size={11} /> Rad etildi
                                               </span>
                                             ) : (
                                               <span style={{

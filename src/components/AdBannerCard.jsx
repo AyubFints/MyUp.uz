@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { Fuel, ArrowRight, Megaphone, Sparkles, Zap, X, Phone, Send, Image as ImageIcon } from 'lucide-react';
 
@@ -145,6 +145,7 @@ export function AdDetailModal({ slide, onClose, onOpenAdvertising }) {
             isVideoUrl(slide.mediaUrl) ? (
               <video
                 src={slide.mediaUrl}
+                preload="metadata"
                 autoPlay
                 loop
                 muted
@@ -293,24 +294,70 @@ export function DesktopSideBanner({
 
   const [currentIndex, setCurrentIndex] = useState(0);
   const [activeModalSlide, setActiveModalSlide] = useState(null);
+  const [isBannerVisible, setIsBannerVisible] = useState(() => {
+    if (typeof window === 'undefined') return true;
+    return window.innerWidth > 768 && document.visibilityState !== 'hidden';
+  });
+  const asideRef = useRef(null);
+  const videoRef = useRef(null);
 
   const totalCount = slides.length;
   const safeIndex = totalCount > 0 ? (currentIndex % totalCount) : 0;
   const currentSlide = totalCount > 0 ? slides[safeIndex] : null;
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+    let intersectVisible = window.innerWidth > 768;
+
+    const syncPlayback = () => {
+      const active = intersectVisible && document.visibilityState !== 'hidden' && window.innerWidth > 768;
+      setIsBannerVisible(active);
+      const vid = videoRef.current;
+      if (vid) {
+        if (active) {
+          vid.play().catch(() => {});
+        } else if (!vid.paused) {
+          vid.pause();
+        }
+      }
+    };
+
+    let io = null;
+    if (typeof IntersectionObserver !== 'undefined' && asideRef.current) {
+      io = new IntersectionObserver(
+        (entries) => {
+          intersectVisible = Boolean(entries[0]?.isIntersecting);
+          syncPlayback();
+        },
+        { threshold: 0.05 }
+      );
+      io.observe(asideRef.current);
+    }
+
+    document.addEventListener('visibilitychange', syncPlayback);
+    window.addEventListener('resize', syncPlayback, { passive: true });
+    syncPlayback();
+
+    return () => {
+      io?.disconnect();
+      document.removeEventListener('visibilitychange', syncPlayback);
+      window.removeEventListener('resize', syncPlayback);
+    };
+  }, [totalCount, currentSlide?.mediaUrl]);
 
   const handleNext = useCallback(() => {
     if (totalCount <= 1) return;
     setCurrentIndex(prev => (prev + 1) % totalCount);
   }, [totalCount]);
 
-  // Avtomatik 6 soniyada keyingi slaydga o'tish
+  // Avtomatik 6 soniyada keyingi slaydga o'tish (faqat ko'ringanda)
   useEffect(() => {
-    if (totalCount <= 1) return;
+    if (totalCount <= 1 || !isBannerVisible) return;
     const timer = setInterval(() => {
       handleNext();
     }, 6000);
     return () => clearInterval(timer);
-  }, [totalCount, handleNext]);
+  }, [totalCount, isBannerVisible, handleNext]);
 
   // Slayd kamida 1 soniya ko'rsatilganda ko'rishlar sonini avtomatik qayd etish (view tracking)
   useEffect(() => {
@@ -377,7 +424,7 @@ export function DesktopSideBanner({
 
   return (
     <>
-      <aside className={`profile-side-video-banner ${side}-banner ${customClass}`}>
+      <aside ref={asideRef} className={`profile-side-video-banner ${side}-banner ${customClass}`}>
         <div className="side-banner-card-wrap">
           {/* Yuqori qator: Chapda [• Reklama] va o'ngda [1/3] (faqat 1 tadan ko'p bo'lsa) */}
           <div className="side-banner-top-bar">
@@ -409,8 +456,10 @@ export function DesktopSideBanner({
             {currentSlide.mediaUrl ? (
               isVideoUrl(currentSlide.mediaUrl) ? (
                 <video
+                  ref={videoRef}
                   src={currentSlide.mediaUrl}
-                  autoPlay
+                  preload="metadata"
+                  autoPlay={isBannerVisible}
                   loop
                   muted
                   playsInline
@@ -420,6 +469,8 @@ export function DesktopSideBanner({
                 <img
                   src={currentSlide.mediaUrl}
                   alt={currentSlide.title}
+                  loading="lazy"
+                  decoding="async"
                   className="side-banner-media-fill"
                 />
               )

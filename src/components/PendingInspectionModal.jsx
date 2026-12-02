@@ -7,14 +7,32 @@ import { Clock, XCircle } from 'lucide-react';
 export default function PendingInspectionModal({ station, isOpen, onClose }) {
   if (!isOpen || !station) return null;
 
-  const isRejected = station.status === 'rejected' || station.isRejected === true;
+  const explicitApproved =
+    station.isApproved === true ||
+    station.is_approved === true ||
+    station.status === 'approved';
+  const isRejected =
+    station.status === 'rejected' ||
+    station.isRejected === true ||
+    (Boolean(station.rejectedAt || station.rejected_at) && !explicitApproved);
 
-  let timeLeftText = "24 soat ichida";
-  if (isRejected && (station.rejectedAt || station.rejected_at)) {
-    const rejTime = station.rejectedAt || station.rejected_at;
-    const msLeft = (new Date(rejTime).getTime() + 24 * 3600 * 1000) - Date.now();
-    const hoursLeft = Math.max(1, Math.ceil(msLeft / (3600 * 1000)));
-    timeLeftText = `${hoursLeft} soatdan so'ng`;
+  let timeLeftText = "24 soatdan so'ng";
+  const expiryBaseTime =
+    station.rejectedSeenAt ||
+    station.rejected_seen_at ||
+    station.rejectedAt ||
+    station.rejected_at;
+  if (isRejected && expiryBaseTime) {
+    const baseMs = new Date(expiryBaseTime).getTime();
+    if (Number.isFinite(baseMs)) {
+      const msLeft = (baseMs + 24 * 3600 * 1000) - Date.now();
+      if (msLeft <= 0) {
+        timeLeftText = "tez orada";
+      } else {
+        const hoursLeft = Math.max(1, Math.ceil(msLeft / (3600 * 1000)));
+        timeLeftText = `${hoursLeft} soatdan so'ng`;
+      }
+    }
   }
 
   const accentColor = isRejected ? '#ef4444' : '#f59e0b';
@@ -85,7 +103,7 @@ export default function PendingInspectionModal({ station, isOpen, onClose }) {
         <p style={{ fontSize: '0.9rem', color: '#94a3b8', lineHeight: 1.6, marginBottom: '1.75rem' }}>
           {isRejected ? (
             <>
-              Siz kiritgan <strong>"{station.name}"</strong> manzili Dastur Administratsiyasi (Super Admin) tomonidan rad etildi. Ushbu manzil 24 soat davomida profilingizda qoladi va <strong>{timeLeftText}</strong> avtomatik ravishda butunlay o'chiriladi.
+              Siz kiritgan <strong>"{station.name}"</strong> manzili Dastur Administratsiyasi (Super Admin) tomonidan rad etildi. Ushbu manzil rad etilgan holatini ko'rganingizdan so'ng 24 soat davomida profilingizda qoladi va <strong>{timeLeftText}</strong> avtomatik ravishda butunlay o'chiriladi.
             </>
           ) : (
             <>

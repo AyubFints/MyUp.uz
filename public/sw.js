@@ -4,7 +4,7 @@
 // & Preserved Notification Click Handler
 // ========================================================
 
-const CACHE_NAME = 'axmap-v10';
+const CACHE_NAME = 'axmap-v12';
 
 // Core shell assets to pre-cache on install for 0ms offline startup
 const PRECACHE_ASSETS = [
@@ -15,6 +15,7 @@ const PRECACHE_ASSETS = [
   '/favicon.svg',
   '/favicon.png',
   '/favicon-192x192.png',
+  '/favicon-144x144.png',
   '/favicon-96x96.png',
   '/favicon-48x48.png',
   '/favicon-32x32.png',

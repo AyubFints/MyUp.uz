@@ -133,12 +133,21 @@ export const markFeedbackAsRead = async (req, res) => {
 // Barcha yangi fikrlarni ko'rilgan deb belgilash (Admin bo'limga kirganda barcha 'yangi'lar 'korildi' bo'ladi)
 export const markAllFeedbacksAsRead = async (req, res) => {
   try {
-    const result = await query(
-      `UPDATE feedbacks
-       SET status = 'korildi'
-       WHERE status = 'yangi'
-       RETURNING id`
-    );
+    const rawIds = Array.isArray(req.body?.ids) ? req.body.ids.filter(Boolean) : [];
+    const result = rawIds.length > 0
+      ? await query(
+          `UPDATE feedbacks
+           SET status = 'korildi'
+           WHERE status = 'yangi' AND id::text = ANY($1::text[])
+           RETURNING id`,
+          [rawIds.map(String)]
+        )
+      : await query(
+          `UPDATE feedbacks
+           SET status = 'korildi'
+           WHERE status = 'yangi'
+           RETURNING id`
+        );
     res.json({ success: true, updatedCount: result.rowCount || 0 });
   } catch (err) {
     console.error('MarkAllFeedbacksAsRead xatosi:', err);

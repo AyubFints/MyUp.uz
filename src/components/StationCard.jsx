@@ -1,15 +1,16 @@
-import React from 'react';
-import { Map, Clock } from 'lucide-react';
+import React, { memo } from 'react';
+import { Map, Clock, X } from 'lucide-react';
 import { formatDistance } from '../utils/distance';
 import { getStationBenzinPrices, stationMatchesFuel } from '../utils/fuel';
 
-export default function StationCard({
+function StationCard({
   station,
   userDistance,
   onSelectStation,
   onNavigate
 }) {
   const isApproved = station.isApproved === true || station.is_approved === true || station.status === 'approved';
+  const isRejected = !isApproved && (station.status === 'rejected' || station.isRejected === true || Boolean(station.rejectedAt || station.rejected_at));
   const isCurrentlyOpen = station.isOpen !== false;
   const hasBenzin = stationMatchesFuel(station, 'benzin');
   
@@ -72,7 +73,23 @@ export default function StationCard({
       <div className="custom-sc-header">
         <h3 className="custom-sc-title">{station.name}</h3>
         <div className="custom-sc-header-right">
-          {!isApproved ? (
+          {isRejected ? (
+            <span style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: '4px',
+              padding: '2px 8px',
+              borderRadius: '6px',
+              fontSize: '0.72rem',
+              fontWeight: 700,
+              background: 'rgba(239, 68, 68, 0.15)',
+              border: '1px solid rgba(239, 68, 68, 0.35)',
+              color: '#ef4444',
+              whiteSpace: 'nowrap'
+            }}>
+              <X size={11} /> Rad etildi
+            </span>
+          ) : !isApproved ? (
             <span style={{
               display: 'inline-flex',
               alignItems: 'center',
@@ -124,7 +141,27 @@ export default function StationCard({
       </div>
 
       {/* 5. Tugmalar */}
-      {!isApproved ? (
+      {isRejected ? (
+        <div className="custom-sc-actions">
+          <button 
+            type="button"
+            className="custom-btn-details" 
+            style={{ 
+              width: '100%', 
+              background: 'rgba(239, 68, 68, 0.15)', 
+              borderColor: 'rgba(239, 68, 68, 0.35)', 
+              color: '#ef4444',
+              display: 'inline-flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              gap: '6px'
+            }} 
+            onClick={(e) => { e.stopPropagation(); onSelectStation(station); }}
+          >
+            <X size={14} /> <span>Rad etildi (Ma'lumot)</span>
+          </button>
+        </div>
+      ) : !isApproved ? (
         <div className="custom-sc-actions">
           <button 
             type="button"
@@ -159,3 +196,5 @@ export default function StationCard({
     </div>
   );
 }
+
+export default memo(StationCard);

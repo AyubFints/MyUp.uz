@@ -32,19 +32,19 @@
     <meta name="msapplication-TileColor" content="#090d16" />
     <meta name="msapplication-TileImage" content="/icons/icon-512x512.png?v=20261129" />
 
-    <!-- Favicon & Browser / Google Search Icons (3-rasm) -->
-    <link rel="icon" type="image/x-icon" href="/favicon.ico?v=20261129" />
-    <link rel="icon" type="image/png" sizes="48x48" href="/favicon-48x48.png?v=20261129" />
-    <link rel="icon" type="image/png" sizes="96x96" href="/favicon-96x96.png?v=20261129" />
-    <link rel="icon" type="image/png" sizes="192x192" href="/favicon-192x192.png?v=20261129" />
-    <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png?v=20261129" />
-    <link rel="icon" type="image/png" sizes="16x16" href="/favicon-16x16.png?v=20261129" />
-    <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=20261129" />
+    <!-- Favicon & Browser / Google Search Icons -->
+    <link rel="icon" type="image/png" sizes="48x48" href="/favicon-48x48.png?v=20261202" />
+    <link rel="icon" type="image/png" sizes="96x96" href="/favicon-96x96.png?v=20261202" />
+    <link rel="icon" type="image/png" sizes="144x144" href="/favicon-144x144.png?v=20261202" />
+    <link rel="icon" type="image/png" sizes="192x192" href="/favicon-192x192.png?v=20261202" />
+    <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png?v=20261202" />
+    <link rel="icon" type="image/png" sizes="16x16" href="/favicon-16x16.png?v=20261202" />
+    <link rel="icon" href="/favicon.ico?v=20261202" sizes="48x48" />
     <link rel="apple-touch-icon" href="/icons/icon-192x192.png?v=20261129" />
     <link rel="apple-touch-icon" sizes="180x180" href="/icons/icon-192x192.png?v=20261129" />
     <link rel="apple-touch-icon" sizes="192x192" href="/icons/icon-192x192.png?v=20261129" />
     <link rel="apple-touch-icon" sizes="512x512" href="/icons/icon-512x512.png?v=20261129" />
-    <link rel="shortcut icon" href="/favicon.ico?v=20261129" />
+    <link rel="shortcut icon" href="/favicon.ico?v=20261202" />
 
     <!-- Mobile & PWA Platform Capabilities -->
     <meta name="application-name" content="AX-Map" />
@@ -54,9 +54,11 @@
     <meta name="apple-mobile-web-app-title" content="AX-Map" />
     <meta name="format-detection" content="telephone=no" />
 
+    <link rel="preload" as="image" href="/ax-app-icon-3d.jpg?v=20261129" fetchpriority="high" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Outfit:wght@500;600;700;800;900&display=swap" />
+    <link rel="preload" as="style" href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Outfit:wght@500;600;700;800;900&display=swap" onload="this.onload=null;this.rel='stylesheet'" />
+    <noscript><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Outfit:wght@500;600;700;800;900&display=swap" /></noscript>
   </head>
   <body>
     <!-- Gradient definition for SVG stars -->

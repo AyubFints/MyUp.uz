@@ -178,17 +178,24 @@ createRoot(document.getElementById('root')).render(
   </ErrorBoundary>
 );
 
-// Service Worker ro'yxatdan o'tkazish (Bildirishnomalar va fon xabarlari uchun)
+// Service Worker ro'yxatdan o'tkazish (Splash animatsiyasiga xalaqit bermasligi uchun kechiktirilgan)
 if ('serviceWorker' in navigator && window.location.protocol.startsWith('http')) {
   window.addEventListener('load', () => {
-    navigator.serviceWorker
-      .register('/sw.js')
-      .then((reg) => {
-        console.log('✅ A-Maps Service Worker faollashtirildi:', reg.scope);
-      })
-      .catch((err) => {
-        console.warn('Service Worker registratsiya ogohlantirish:', err.message);
-      });
+    const registerSw = () => {
+      navigator.serviceWorker
+        .register('/sw.js')
+        .then((reg) => {
+          console.log('✅ A-Maps Service Worker faollashtirildi:', reg.scope);
+        })
+        .catch((err) => {
+          console.warn('Service Worker registratsiya ogohlantirish:', err.message);
+        });
+    };
+    if (typeof window.requestIdleCallback === 'function') {
+      setTimeout(() => window.requestIdleCallback(registerSw, { timeout: 2000 }), 4000);
+    } else {
+      setTimeout(registerSw, 4200);
+    }
   });
 }
 

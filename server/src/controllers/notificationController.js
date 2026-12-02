@@ -16,6 +16,7 @@ export const getUserNotifications = async (req, res) => {
     const phone = req.query.phone || req.user?.phone || null;
     const cleanPhone = phone ? String(phone).replace(/\s+/g, '') : null;
     const phoneDigits = phone ? String(phone).replace(/\D/g, '') : '';
+    const last9 = phoneDigits.length >= 9 ? phoneDigits.slice(-9) : '';
 
     const isUUID = userId && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(userId);
 
@@ -38,14 +39,14 @@ export const getUserNotifications = async (req, res) => {
     const params = [];
 
     if (isUUID && phoneDigits) {
-      params.push(userId, phoneDigits);
-      sql += ` AND (user_id = $1 OR (REGEXP_REPLACE(user_phone, '\\D', '', 'g') = $2 AND $2 != ''))`;
+      params.push(userId, phoneDigits, last9);
+      sql += ` AND (user_id = $1 OR (REGEXP_REPLACE(user_phone, '\\D', '', 'g') = $2 AND $2 != '') OR ($3 != '' AND RIGHT(REGEXP_REPLACE(user_phone, '\\D', '', 'g'), 9) = $3))`;
     } else if (isUUID) {
       params.push(userId);
       sql += ` AND user_id = $1`;
     } else if (phoneDigits) {
-      params.push(phoneDigits);
-      sql += ` AND REGEXP_REPLACE(user_phone, '\\D', '', 'g') = $1`;
+      params.push(phoneDigits, last9);
+      sql += ` AND (REGEXP_REPLACE(user_phone, '\\D', '', 'g') = $1 OR ($2 != '' AND RIGHT(REGEXP_REPLACE(user_phone, '\\D', '', 'g'), 9) = $2))`;
     }
 
     sql += ` ORDER BY created_at DESC LIMIT 50`;
@@ -66,6 +67,7 @@ export const markNotificationsRead = async (req, res) => {
     const userId = req.user?.id || req.body?.userId || null;
     const phone = req.body?.phone || req.user?.phone || null;
     const phoneDigits = phone ? String(phone).replace(/\D/g, '') : '';
+    const last9 = phoneDigits.length >= 9 ? phoneDigits.slice(-9) : '';
     const { id } = req.body || {};
 
     let sql = `
@@ -82,14 +84,14 @@ export const markNotificationsRead = async (req, res) => {
     } else {
       const isUUID = userId && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(userId);
       if (isUUID && phoneDigits) {
-        params.push(userId, phoneDigits);
-        sql += ` AND (user_id = $1 OR (REGEXP_REPLACE(user_phone, '\\D', '', 'g') = $2 AND $2 != ''))`;
+        params.push(userId, phoneDigits, last9);
+        sql += ` AND (user_id = $1 OR (REGEXP_REPLACE(user_phone, '\\D', '', 'g') = $2 AND $2 != '') OR ($3 != '' AND RIGHT(REGEXP_REPLACE(user_phone, '\\D', '', 'g'), 9) = $3))`;
       } else if (isUUID) {
         params.push(userId);
         sql += ` AND user_id = $1`;
       } else if (phoneDigits) {
-        params.push(phoneDigits);
-        sql += ` AND REGEXP_REPLACE(user_phone, '\\D', '', 'g') = $1`;
+        params.push(phoneDigits, last9);
+        sql += ` AND (REGEXP_REPLACE(user_phone, '\\D', '', 'g') = $1 OR ($2 != '' AND RIGHT(REGEXP_REPLACE(user_phone, '\\D', '', 'g'), 9) = $2))`;
       }
     }
 

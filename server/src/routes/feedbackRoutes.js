@@ -14,6 +14,7 @@ const router = express.Router();
 router.post('/', createFeedback);
 router.get('/', optionalAuth, getFeedbacks);
 router.patch('/mark-read', requireAdmin, markAllFeedbacksAsRead);
+router.post('/mark-read', requireAdmin, markAllFeedbacksAsRead);
 router.patch('/:id/read', requireAdmin, markFeedbackAsRead);
 router.patch('/:id/reply', requireAdmin, replyFeedback);
 router.delete('/:id', requireAdmin, deleteFeedback);

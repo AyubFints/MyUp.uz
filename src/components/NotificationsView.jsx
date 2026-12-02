@@ -346,13 +346,15 @@ export default function NotificationsView({
       .then((res) => {
         if (isMounted && res.success && Array.isArray(res.notifications)) {
           const userPhoneDigits = userPhone.replace(/\D/g, "");
+          const userLast9 = userPhoneDigits.length >= 9 ? userPhoneDigits.slice(-9) : "";
           // Faqat joriy foydalanuvchiga tegishli bildirishnomalar
           const myOnly = res.notifications.filter(n => {
             const nPhoneDigits = (n.userPhone || n.phone || "").replace(/\D/g, "");
+            const nLast9 = nPhoneDigits.length >= 9 ? nPhoneDigits.slice(-9) : "";
             const hasOwnerMeta = Boolean(n.userId || nPhoneDigits);
             if (!hasOwnerMeta) return true;
             if (userId && n.userId && n.userId === userId) return true;
-            if (userPhoneDigits && nPhoneDigits && nPhoneDigits === userPhoneDigits) return true;
+            if (userPhoneDigits && nPhoneDigits && (nPhoneDigits === userPhoneDigits || (userLast9 && nLast9 && userLast9 === nLast9))) return true;
             return false;
           });
 
@@ -725,8 +727,8 @@ export default function NotificationsView({
             {incomingNotifications.filter((item) => item && typeof item === 'object').map((item) => {
               const idStr = String(item.id ?? '');
               const titleStr = typeof item.title === 'string' ? item.title : String(item.title ?? '');
-              const isApprovedNotif = item.type === 'station_approved' || item.badge === 'Tasdiqlandi' || titleStr.includes('tasdiqlandi');
-              const isRejectedNotif = item.type === 'station_rejected' || item.badge === 'Rad etildi' || titleStr.includes('rad etildi');
+              const isApprovedNotif = item.type === 'station_approved' || item.badge === 'Tasdiqlandi' || titleStr.toLowerCase().includes('tasdiqlandi');
+              const isRejectedNotif = item.type === 'station_rejected' || item.badge === 'Rad etildi' || titleStr.toLowerCase().includes('rad etildi');
               const isLocationGuide = item.type === 'location_guide' || idStr.startsWith('sys_location_guide');
 
               return (
