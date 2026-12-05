@@ -3,6 +3,7 @@ import {
   ChevronLeft, ChevronRight, MapPin, Phone, Info, Navigation, X, Maximize2, Fuel
 } from 'lucide-react';
 import { formatDistance } from '../utils/distance';
+import { resolveMediaUrl } from '../api/client';
 import { getStationBenzinPrices, stationMatchesFuel } from '../utils/fuel';
 
 // 1. Maxsus SVG ikonlar
@@ -64,10 +65,12 @@ export default function StationDetailModal({
 
   if (!station) return null;
 
-  // Rasmlar ro'yxatini yig'ish
-  const images = (station.images && station.images.length > 0)
+  // Rasmlar ro'yxatini yig'ish (relative /api/media/... manzillarni to'liq URL ga o'girish)
+  const rawImages = (station.images && station.images.length > 0)
     ? station.images
     : (station.image ? [station.image] : [DEFAULT_STATION_IMG]);
+  const images = rawImages.map((img) => resolveMediaUrl(img)).filter(Boolean);
+  if (images.length === 0) images.push(DEFAULT_STATION_IMG);
 
   const currentImage = images[activeImageIndex] || DEFAULT_STATION_IMG;
 

@@ -70,6 +70,97 @@ export const getApiBaseUrl = () => {
 
 export const API_BASE_URL = getApiBaseUrl();
 
+export function resolveMediaUrl(value) {
+  if (typeof value !== 'string') return '';
+  const trimmed = value.trim();
+  if (!trimmed) return '';
+  const normalized = trimmed.startsWith('/uploads/')
+    ? trimmed.replace(/^\/uploads\//, '/api/media/')
+    : trimmed;
+  if (normalized.startsWith('/api/media/')) {
+    const origin = getApiBaseUrl().replace(/\/api\/?$/, '');
+    return origin ? `${origin}${normalized}` : normalized;
+  }
+  return trimmed;
+}
+
+const AD_VIEW_SESSION_STORAGE_KEY = 'myup_ad_session_id';
+const AD_VIEWED_IDS_STORAGE_KEY = 'myup_viewed_ad_ids';
+const viewedAdIdsInMemory = new Set();
+
+function loadViewedAdIdsFromSession() {
+  if (typeof sessionStorage === 'undefined') return;
+  try {
+    const raw = sessionStorage.getItem(AD_VIEWED_IDS_STORAGE_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      for (const id of parsed) {
+        if (id) viewedAdIdsInMemory.add(String(id));
+      }
+    }
+  } catch {}
+}
+
+function getAdSessionId() {
+  if (typeof sessionStorage === 'undefined') return 'anon';
+  try {
+    let sid = sessionStorage.getItem(AD_VIEW_SESSION_STORAGE_KEY);
+    if (!sid) {
+      sid = `ad_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+      sessionStorage.setItem(AD_VIEW_SESSION_STORAGE_KEY, sid);
+    }
+    return sid;
+  } catch {
+    return 'anon';
+  }
+}
+
+export function trackAdView(id) {
+  if (!id) return Promise.resolve({ success: false });
+  const adId = String(id).trim();
+  if (!adId || adId.startsWith('sample')) return Promise.resolve({ success: false });
+
+  loadViewedAdIdsFromSession();
+  if (viewedAdIdsInMemory.has(adId)) {
+    return Promise.resolve({ success: true, deduplicated: true });
+  }
+
+  viewedAdIdsInMemory.add(adId);
+  if (typeof sessionStorage !== 'undefined') {
+    try {
+      sessionStorage.setItem(AD_VIEWED_IDS_STORAGE_KEY, JSON.stringify([...viewedAdIdsInMemory]));
+    } catch {}
+  }
+
+  return request(
+    `/ads/${encodeURIComponent(adId)}/view`,
+    {
+      method: 'POST',
+      headers: {
+        'X-Ad-Session': getAdSessionId(),
+      },
+      timeout: 5000,
+    },
+    0
+  ).catch(() => ({ success: false }));
+}
+
+export function trackAdClick(id) {
+  if (!id) return Promise.resolve({ success: false });
+  const adId = String(id).trim();
+  if (!adId || adId.startsWith('sample')) return Promise.resolve({ success: false });
+
+  return request(
+    `/ads/${encodeURIComponent(adId)}/click`,
+    {
+      method: 'POST',
+      timeout: 5000,
+    },
+    0
+  ).catch(() => ({ success: false }));
+}
+
 // Yordamchi so'rov yuboruvchi funksiya (avtomatik retry va barqaror timeout)
 async function request(endpoint, options = {}, retries = 2) {
   const token = localStorage.getItem('myup_token');
@@ -276,8 +367,8 @@ export const api = {
   ads: {
     getActive: (side) => request(`/ads${side ? `?side=${side}` : ''}`),
     getAllAdmin: () => request('/ads/admin'),
-    recordView: (id) => request(`/ads/${id}/view`, { method: 'POST' }),
-    recordClick: (id) => request(`/ads/${id}/click`, { method: 'POST' }),
+    recordView: (id) => trackAdView(id),
+    recordClick: (id) => trackAdClick(id),
     create: (adData) =>
       request('/ads/admin', {
         method: 'POST',

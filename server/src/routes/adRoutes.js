@@ -9,12 +9,12 @@ import {
   recordAdView,
   recordAdClick,
 } from '../controllers/adController.js';
-import { requireAdmin } from '../middlewares/authMiddleware.js';
+import { optionalAuth, requireAdmin } from '../middlewares/authMiddleware.js';
 
 const router = express.Router();
 
 // Ommaviy (A-Maps va MyUp client ilovasi uchun faol reklamalar)
-router.get('/', getActiveAds);
+router.get('/', optionalAuth, getActiveAds);
 router.post('/', createAd); // Super Admin /api/ads ga to'g'ridan-to'g'ri so'rov yuborsa ham qabul qiladi
 
 // Reklama ko'rilgani va bosilganini qayd etish (ommaviy)

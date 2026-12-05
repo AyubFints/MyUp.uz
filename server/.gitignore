@@ -15,6 +15,7 @@ npm-debug.log*
 
 # Backups and temp
 backups/
+uploads/
 *.sql
 *.sql.gz
 *.bak

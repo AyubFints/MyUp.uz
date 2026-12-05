@@ -9,6 +9,7 @@ import rateLimit from 'express-rate-limit';
 import dotenv from 'dotenv';
 import { pool } from './config/db.js';
 import apiRoutes from './routes/index.js';
+import { ensureUploadDirs, migrateExistingBase64Media, UPLOADS_ROOT } from './utils/mediaStorage.js';
 
 const __server_dir = path.dirname(fileURLToPath(import.meta.url));
 
@@ -182,10 +183,23 @@ const strictAuthLimiter = rateLimit({
 app.use('/api/auth/login', strictAuthLimiter);
 app.use('/api/auth/register', strictAuthLimiter);
 
+// 8. Ommaviy saqlangan media fayllarni (rasm/video URL) berish
+ensureUploadDirs();
+const mediaStaticOptions = {
+  maxAge: '365d',
+  immutable: true,
+  setHeaders: (res) => {
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+  },
+};
+app.use('/api/media', express.static(UPLOADS_ROOT, mediaStaticOptions));
+app.use('/uploads', express.static(UPLOADS_ROOT, mediaStaticOptions));
+
 // Barcha /api/ yo'nalishlariga umumiy cheklov o'rnatish
 app.use('/api/', generalApiLimiter);
 
-// 8. Asosiy API marshrutlari
+// Asosiy API marshrutlari
 app.use('/api', apiRoutes);
 
 // 9. 404 Handler
@@ -210,6 +224,7 @@ const server = app.listen(PORT, () => {
   console.log(`🌐 Manzil: http://localhost:${PORT}`);
   console.log(`🩺 Health check: http://localhost:${PORT}/api/health`);
   console.log(`=========================================`);
+  migrateExistingBase64Media().catch(() => {});
 });
 
 // Cloudflare Tunnel va teskari proksi bilan keep-alive poygasi (ECONNRESET / Failed to fetch) ning oldini olish

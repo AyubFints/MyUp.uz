@@ -9284,7 +9284,69 @@ body {
     box-shadow: 0 4px 16px rgba(0, 0, 0, 0.18);
     user-select: none;
     flex-shrink: 0;
-    transition: transform 0.2s ease, box-shadow 0.2s ease;
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+    will-change: height, margin-bottom, opacity, transform;
+    transition:
+      height 0.48s cubic-bezier(0.22, 1, 0.36, 1),
+      margin-bottom 0.48s cubic-bezier(0.22, 1, 0.36, 1),
+      border-width 0.36s ease,
+      opacity 0.36s ease,
+      transform 0.48s cubic-bezier(0.22, 1, 0.36, 1),
+      box-shadow 0.32s ease !important;
+  }
+
+  .mobile-map-find-banner.is-search-hidden,
+  .dark-theme-home .mobile-map-find-banner.is-search-hidden,
+  .dark-theme-home.is-light .mobile-map-find-banner.is-search-hidden {
+    height: 0 !important;
+    min-height: 0 !important;
+    margin-bottom: 0 !important;
+    border-width: 0 !important;
+    opacity: 0 !important;
+    transform: translate3d(0, -10px, 0) scale(0.96) !important;
+    box-shadow: none !important;
+    pointer-events: none !important;
+    animation: none !important;
+  }
+
+  @keyframes mobileSearchResultsFadeIn {
+    0% {
+      opacity: 0;
+      transform: translate3d(0, 12px, 0);
+    }
+    100% {
+      opacity: 1;
+      transform: translate3d(0, 0, 0);
+    }
+  }
+
+  @keyframes mobileSearchItemReveal {
+    0% {
+      opacity: 0;
+      transform: translate3d(0, 10px, 0) scale(0.985);
+    }
+    100% {
+      opacity: var(--focus-opacity, 1);
+      transform: scale(var(--focus-scale, 1)) translateZ(0);
+    }
+  }
+
+  .station-search-results-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    width: 100%;
+  }
+
+  .station-search-results-wrap.is-mobile-search-entering {
+    animation: mobileSearchResultsFadeIn 0.42s cubic-bezier(0.22, 1, 0.36, 1) both;
+    will-change: opacity, transform;
+  }
+
+  .station-search-results-wrap.is-search-results-active .custom-station-card,
+  .station-search-results-wrap.is-search-results-active .empty-stations-notice {
+    animation: mobileSearchItemReveal 0.34s cubic-bezier(0.22, 1, 0.36, 1) both;
   }
 
   .mobile-map-find-banner:active {
@@ -9335,10 +9397,13 @@ body {
   }
 }
 
-/* Desktopda (769px va undan katta ekranda) mobil xarita bannerini yashirish */
+/* Desktopda (769px va undan katta ekranda) mobil xarita bannerini yashirish va o'zgarmas layoutni saqlash */
 @media (min-width: 769px) {
   .mobile-map-find-banner {
     display: none !important;
+  }
+  .station-search-results-wrap {
+    display: contents !important;
   }
 }
 
@@ -21338,6 +21403,69 @@ body.light-theme .location-fallback-btn {
     transform: scale(0.92);
   }
 
+  .top-header .header-search-center {
+    height: 40px;
+    min-height: 40px;
+  }
+
+  .top-header.mobile-header-compact .header-search-center {
+    height: 35px;
+    min-height: 35px;
+  }
+
+  /* Mobil header qidiruvining pastga to'liq kenglikda kengayishi va silliq qaytib yopilishi */
+  .top-header.mobile-search-floating .header-search-bar {
+    position: fixed !important;
+    top: var(--ms-top, 12px) !important;
+    left: var(--ms-left, 10px) !important;
+    width: var(--ms-width, calc(100vw - 20px)) !important;
+    height: var(--ms-height, 40px) !important;
+    max-width: none !important;
+    margin: 0 !important;
+    z-index: 2050 !important;
+    box-sizing: border-box !important;
+  }
+
+  .top-header.mobile-search-instant .header-search-bar {
+    transition: none !important;
+  }
+
+  .top-header.mobile-search-animating .header-search-bar {
+    transition:
+      top 0.48s cubic-bezier(0.22, 1, 0.36, 1),
+      left 0.48s cubic-bezier(0.22, 1, 0.36, 1),
+      width 0.48s cubic-bezier(0.22, 1, 0.36, 1),
+      height 0.48s cubic-bezier(0.22, 1, 0.36, 1),
+      padding 0.48s cubic-bezier(0.22, 1, 0.36, 1),
+      border-radius 0.48s cubic-bezier(0.22, 1, 0.36, 1),
+      background-color 0.38s ease,
+      border-color 0.38s ease,
+      box-shadow 0.44s ease !important;
+    will-change: top, left, width, height, border-radius;
+  }
+
+  .top-header.mobile-search-expanded .header-search-bar {
+    height: 46px !important;
+    padding: 8px 14px !important;
+    border-radius: 16px !important;
+    background-color: #2b2b32 !important;
+    border-color: #38bdf8 !important;
+    box-shadow:
+      0 14px 36px rgba(0, 0, 0, 0.48),
+      0 0 0 3px rgba(56, 189, 248, 0.18) !important;
+  }
+
+  .top-header.mobile-search-expanded .header-search-input {
+    font-size: 0.95rem !important;
+  }
+
+  .top-header.mobile-search-expanded .header-search-clear {
+    width: 26px !important;
+    height: 26px !important;
+    background: #52525e !important;
+    color: #ffffff !important;
+  }
+
   /* 1-video 1-telefon ("1 Sliding bar"), 5-telefon ("Hide on scroll") va 6-telefon ("Badges") */
   .modern-bottom-nav.bottom-nav-bar {
     background: rgba(18, 18, 22, 0.94) !important;
@@ -21575,7 +21703,12 @@ body.light-theme .location-fallback-btn {
   }
   .mobile-scroll-card-enter,
   .modern-bottom-nav.bottom-nav-bar,
-  .top-header {
+  .top-header,
+  .top-header.mobile-search-animating .header-search-bar,
+  .mobile-map-find-banner,
+  .station-search-results-wrap.is-mobile-search-entering,
+  .station-search-results-wrap.is-search-results-active .custom-station-card,
+  .station-search-results-wrap.is-search-results-active .empty-stations-notice {
     animation: none !important;
     transition: none !important;
   }

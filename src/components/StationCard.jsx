@@ -108,9 +108,11 @@ function StationCard({
           ) : (
             isCurrentlyOpen && <span className="custom-sc-status custom-open">Ochiq</span>
           )}
-          <span className="custom-sc-distance-val">
-            {formatDistance(userDistance)}
-          </span>
+          {userDistance !== undefined && userDistance !== null && !isNaN(userDistance) && (
+            <span className="custom-sc-distance-val">
+              {formatDistance(userDistance)}
+            </span>
+          )}
         </div>
       </div>
 

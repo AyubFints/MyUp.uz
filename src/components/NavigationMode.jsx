@@ -7,7 +7,7 @@ import './NavigationMode.css';
 import { 
   X, Check,
   CornerUpRight, CornerUpLeft, ArrowUp, RotateCcw, Crosshair,
-  Volume2, VolumeX, Fuel, Navigation, ExternalLink, MapPin
+  Volume2, VolumeX, Fuel, Navigation, MapPinOff
 } from 'lucide-react';
 import { calculateDistance } from '../utils/distance';
 import { getAppMapStyle } from '../utils/mapStyle';
@@ -112,7 +112,7 @@ function getRoundedTurnInstruction(distKm, maneuver, streetName) {
     distUnit = "m";
   }
 
-  const street = streetName ? `${streetName} ko'chasiga` : "Xadra ko'chasiga";
+  const street = streetName ? `${streetName} ko'chasiga` : "Yo'nalish bo'yicha";
 
   return { distNum, distUnit, turnAction, street, modifier, type };
 }
@@ -124,16 +124,29 @@ export default function NavigationMode({ targetStation, userCoords, onClose }) {
   const carIconRef = useRef(null);
   const destMarkerRef = useRef(null);
 
-  const [currentPos, setCurrentPos] = useState(userCoords || { lat: 41.311081, lng: 69.240562 });
+  const hasInitialUserCoords = Boolean(
+    userCoords && userCoords.lat !== undefined && userCoords.lat !== null &&
+    userCoords.lng !== undefined && userCoords.lng !== null &&
+    !isNaN(Number(userCoords.lat)) && !isNaN(Number(userCoords.lng))
+  );
+  const [currentPos, setCurrentPos] = useState(() =>
+    hasInitialUserCoords
+      ? { lat: Number(userCoords.lat), lng: Number(userCoords.lng) }
+      : null
+  );
+  const currentPosRef = useRef(currentPos);
+  useEffect(() => {
+    currentPosRef.current = currentPos;
+  }, [currentPos]);
+
   const [routeCoords, setRouteCoords] = useState([]); // [[lat, lng], ...]
   const routeCoordsRef = useRef([]);
   const [steps, setSteps] = useState([]);
   const [currentStepIndex, setCurrentStepIndex] = useState(0);
 
-  const [distanceToTarget, setDistanceToTarget] = useState(1.3); // km
+  const [distanceToTarget, setDistanceToTarget] = useState(null); // km (null when GPS unavailable)
   const [routeDistanceMeters, setRouteDistanceMeters] = useState(0);
   const [routeDurationSeconds, setRouteDurationSeconds] = useState(0);
-  const [showExternalNavSheet, setShowExternalNavSheet] = useState(false);
   const [speed, setSpeed] = useState(0); // km/h
   const [isArrived, setIsArrived] = useState(false);
   const [isRerouting, setIsRerouting] = useState(false);
@@ -173,6 +186,28 @@ export default function NavigationMode({ targetStation, userCoords, onClose }) {
 
   const navGasPressure = targetStation?.gasPressure || targetStation?.pressure || targetStation?.pressures?.metan || null;
 
+  const ensureUserMarker = (map, pos) => {
+    if (!map || !pos || pos.lat == null || pos.lng == null) return;
+    if (userMarkerRef.current) {
+      userMarkerRef.current.setLngLat([pos.lng, pos.lat]);
+      return;
+    }
+    const carEl = document.createElement('div');
+    carEl.className = 'nav-user-car-marker';
+    carEl.innerHTML = `
+      <div class="nav-car-pulse"></div>
+      <div class="nav-car-icon" id="nav-car-rotate-target">
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="#0284c7" stroke="#ffffff" stroke-width="2.5">
+          <polygon points="12 2 19 21 12 17 5 21 12 2"></polygon>
+        </svg>
+      </div>
+    `;
+    carIconRef.current = carEl.querySelector('#nav-car-rotate-target');
+    userMarkerRef.current = new maplibregl.Marker({ element: carEl })
+      .setLngLat([pos.lng, pos.lat])
+      .addTo(map);
+  };
+
   // 1. O'zimizning MapLibre GL vektor xaritasini initsializatsiya qilish
   useEffect(() => {
     if (!mapContainerRef.current || mapRef.current) return;
@@ -184,12 +219,21 @@ export default function NavigationMode({ targetStation, userCoords, onClose }) {
 
         if (!isMounted || !mapContainerRef.current) return;
 
+        const initPos = currentPosRef.current;
+        const targetLatNum = Number(targetStation?.lat);
+        const targetLngNum = Number(targetStation?.lng);
+        const initialCenter = initPos
+          ? [initPos.lng, initPos.lat]
+          : (!isNaN(targetLngNum) && !isNaN(targetLatNum)
+            ? [targetLngNum, targetLatNum]
+            : [69.240562, 41.311081]);
+
         const map = new maplibregl.Map({
           container: mapContainerRef.current,
           style: mapStyle,
-          center: [currentPos.lng, currentPos.lat],
-          zoom: 16.5,
-          pitch: 45, // 3D ko'rinish
+          center: initialCenter,
+          zoom: initPos ? 16.5 : 15,
+          pitch: initPos ? 45 : 30, // 3D ko'rinish
           attributionControl: false,
         });
 
@@ -197,22 +241,10 @@ export default function NavigationMode({ targetStation, userCoords, onClose }) {
         if (!isMounted) return;
         mapRef.current = map;
 
-        // Foydalanuvchi mashina/navigator yo'nalish belgisi (2-rasm stili)
-        const carEl = document.createElement('div');
-        carEl.className = 'nav-user-car-marker';
-        carEl.innerHTML = `
-          <div class="nav-car-pulse"></div>
-          <div class="nav-car-icon" id="nav-car-rotate-target">
-            <svg width="22" height="22" viewBox="0 0 24 24" fill="#0284c7" stroke="#ffffff" stroke-width="2.5">
-              <polygon points="12 2 19 21 12 17 5 21 12 2"></polygon>
-            </svg>
-          </div>
-        `;
-        carIconRef.current = carEl.querySelector('#nav-car-rotate-target');
-
-        userMarkerRef.current = new maplibregl.Marker({ element: carEl })
-          .setLngLat([currentPos.lng, currentPos.lat])
-          .addTo(map);
+        // Faqat haqiqiy GPS nuqtasi mavjud bo'lsagina foydalanuvchi mashinasi pinini qo'yamiz
+        if (currentPosRef.current) {
+          ensureUserMarker(map, currentPosRef.current);
+        }
 
         // Manzil nishoni (2-rasmdagi to'q ko'k va to'q sariq nuqtali pin va oq yozuvli yorliq)
         if (targetStation && targetStation.lat && targetStation.lng) {
@@ -390,9 +422,13 @@ export default function NavigationMode({ targetStation, userCoords, onClose }) {
     }
   };
 
-  // Navigatsiya ochilganda darhol eng aniq GPS joylashuvni aniqlash va marshrut tuzish
+  // Navigatsiya ochilganda darhol eng aniq GPS joylashuvni aniqlash va marshrut tuzish (hech qachon soxta Toshkent markazidan chizilmaydi)
   useEffect(() => {
     let active = true;
+
+    if (currentPosRef.current && targetStation) {
+      fetchRoute(currentPosRef.current);
+    }
 
     if ('geolocation' in navigator) {
       navigator.geolocation.getCurrentPosition(
@@ -405,8 +441,8 @@ export default function NavigationMode({ targetStation, userCoords, onClose }) {
           setCurrentPos(exactPos);
           prevPosRef.current = exactPos;
 
-          if (userMarkerRef.current) {
-            userMarkerRef.current.setLngLat([exactPos.lng, exactPos.lat]);
+          if (mapRef.current) {
+            ensureUserMarker(mapRef.current, exactPos);
           }
 
           if (targetStation) {
@@ -415,14 +451,12 @@ export default function NavigationMode({ targetStation, userCoords, onClose }) {
         },
         (err) => {
           console.warn("Aniq GPS joylashuvni olishda xato:", err);
-          if (active && currentPos && targetStation) {
-            fetchRoute(currentPos);
+          if (active && currentPosRef.current && targetStation && (!routeCoordsRef.current || routeCoordsRef.current.length === 0)) {
+            fetchRoute(currentPosRef.current);
           }
         },
         { enableHighAccuracy: true, timeout: 6000, maximumAge: 0 }
       );
-    } else if (currentPos && targetStation) {
-      fetchRoute(currentPos);
     }
 
     return () => {
@@ -445,30 +479,29 @@ export default function NavigationMode({ targetStation, userCoords, onClose }) {
           setSpeed(Math.round(pos.coords.speed * 3.6));
         }
 
-        const bearing = getBearing(
-          prevPosRef.current.lat,
-          prevPosRef.current.lng,
-          nextPos.lat,
-          nextPos.lng
-        );
+        const prevPos = prevPosRef.current;
+        const bearing = prevPos
+          ? getBearing(prevPos.lat, prevPos.lng, nextPos.lat, nextPos.lng)
+          : 0;
         prevPosRef.current = nextPos;
         setCurrentPos(nextPos);
 
-        if (userMarkerRef.current) {
-          userMarkerRef.current.setLngLat([nextPos.lng, nextPos.lat]);
-        }
-        if (carIconRef.current) {
-          carIconRef.current.style.transform = `rotate(${bearing}deg)`;
-        }
-
         if (mapRef.current) {
+          ensureUserMarker(mapRef.current, nextPos);
+          if (carIconRef.current && prevPos) {
+            carIconRef.current.style.transform = `rotate(${bearing}deg)`;
+          }
           mapRef.current.easeTo({
             center: [nextPos.lng, nextPos.lat],
             duration: 1000,
           });
         }
 
-        if (routeCoordsRef.current && routeCoordsRef.current.length > 0) {
+        if (!routeCoordsRef.current || routeCoordsRef.current.length === 0) {
+          if (targetStation) {
+            fetchRoute(nextPos);
+          }
+        } else {
           const offDist = getMinDistanceToRoute(nextPos, routeCoordsRef.current);
           const now = Date.now();
           if (offDist > 0.045 && now - lastRerouteTimeRef.current > 5000) {
@@ -488,7 +521,7 @@ export default function NavigationMode({ targetStation, userCoords, onClose }) {
 
   // 5. Yetib kelish va burilish qadamlarini tekshirish
   useEffect(() => {
-    if (!steps || steps.length === 0 || !targetStation) return;
+    if (!currentPos || !steps || steps.length === 0 || !targetStation) return;
 
     const distToTarget = calculateDistance(
       currentPos.lat,
@@ -529,13 +562,21 @@ export default function NavigationMode({ targetStation, userCoords, onClose }) {
     }
   }, [currentPos, steps, currentStepIndex, targetStation, isMuted]);
 
-  // Markazlashtirish (Foydalanuvchi joyiga qaytish)
+  // Markazlashtirish (Foydalanuvchi joyiga yoki manzilga qaytish)
   const handleRecenter = () => {
-    if (mapRef.current) {
+    if (!mapRef.current) return;
+    if (currentPos) {
       mapRef.current.flyTo({
         center: [currentPos.lng, currentPos.lat],
         zoom: 17,
         pitch: 45,
+        duration: 800,
+      });
+    } else if (targetStation?.lat && targetStation?.lng) {
+      mapRef.current.flyTo({
+        center: [Number(targetStation.lng), Number(targetStation.lat)],
+        zoom: 15,
+        pitch: 30,
         duration: 800,
       });
     }
@@ -543,7 +584,7 @@ export default function NavigationMode({ targetStation, userCoords, onClose }) {
 
   // Navigatsiyani to'xtatish
   const handleExitNav = () => {
-    if (targetStation && (isArrived || distanceToTarget <= 0.25)) {
+    if (targetStation && (isArrived || (distanceToTarget !== null && distanceToTarget <= 0.25))) {
       try {
         localStorage.setItem(
           'myup_pending_review_station',
@@ -562,7 +603,7 @@ export default function NavigationMode({ targetStation, userCoords, onClose }) {
   // 6. Hisoblangan metrikalar va burilish ko'rsatmalari
   const currentStep = steps[currentStepIndex];
   let distToManeuver = 0.4; // boshlang'ich default 400m
-  if (currentStep && currentStep.maneuver && currentStep.maneuver.location) {
+  if (currentPos && currentStep && currentStep.maneuver && currentStep.maneuver.location) {
     distToManeuver = calculateDistance(
       currentPos.lat,
       currentPos.lng,
@@ -571,24 +612,66 @@ export default function NavigationMode({ targetStation, userCoords, onClose }) {
     );
   }
 
-  const turnInfo = getRoundedTurnInstruction(
-    distToManeuver,
-    currentStep?.maneuver,
-    currentStep?.name
-  );
+  const isGpsOff = !currentPos;
+
+  const handleRetryGps = () => {
+    if (typeof navigator === 'undefined' || !('geolocation' in navigator)) return;
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        const exactPos = {
+          lat: pos.coords.latitude,
+          lng: pos.coords.longitude,
+        };
+        setCurrentPos(exactPos);
+        prevPosRef.current = exactPos;
+        if (mapRef.current) {
+          ensureUserMarker(mapRef.current, exactPos);
+          mapRef.current.flyTo({
+            center: [exactPos.lng, exactPos.lat],
+            zoom: 16.5,
+            pitch: 45,
+            duration: 800,
+          });
+        }
+        if (targetStation) {
+          fetchRoute(exactPos);
+        }
+      },
+      () => {},
+      { enableHighAccuracy: true, timeout: 6000, maximumAge: 0 }
+    );
+  };
+
+  const turnInfo = currentPos && steps.length > 0
+    ? getRoundedTurnInstruction(
+        distToManeuver,
+        currentStep?.maneuver,
+        currentStep?.name
+      )
+    : {
+        distNum: 'GPS',
+        distUnit: currentPos ? '...' : "O'CHIQ",
+        turnAction: currentPos ? "Marshrut hisoblanmoqda..." : "Joylashuv (GPS) aniqlanmadi",
+        street: currentPos
+          ? (targetStation?.name || "Yo'nalishga")
+          : "Yo'nalishni boshlash uchun qurilmangizda GPS ni yoqing",
+        modifier: 'straight',
+        type: 'depart',
+      };
 
   let InstructionIcon = CornerUpRight;
-  const modifier = currentStep?.maneuver?.modifier || 'right';
+  const modifier = currentStep?.maneuver?.modifier || (currentPos ? 'right' : 'straight');
   if (modifier.includes('left')) InstructionIcon = CornerUpLeft;
   else if (modifier.includes('uturn')) InstructionIcon = RotateCcw;
   else if (modifier.includes('straight')) InstructionIcon = ArrowUp;
+  const BannerIcon = isGpsOff ? MapPinOff : InstructionIcon;
 
   // Keyingi qadam (Subbar)
   const nextStep = steps[currentStepIndex + 1];
   const nextStepName = nextStep?.name ? nextStep.name : (targetStation?.name || "Yo'nalish manzili");
   const nextStepDist = nextStep && nextStep.distance 
     ? (nextStep.distance < 1000 ? `${Math.round(nextStep.distance)} m` : `${(nextStep.distance / 1000).toFixed(1).replace('.', ',')} km`)
-    : "900 m";
+    : (currentPos && steps.length > 0 ? "900 m" : "GPS kutilmoqda");
 
   // Qolgan masofa va vaqtni 99% aniqlikdagi real avtomobil yo'li bo'yicha hisoblash
   const remainingStepsDist = useMemo(() => {
@@ -600,45 +683,25 @@ export default function NavigationMode({ targetStation, userCoords, onClose }) {
     return sum;
   }, [steps, currentStepIndex]);
 
-  const effectiveDistanceKm = remainingStepsDist > 0
-    ? (remainingStepsDist / 1000)
-    : (routeDistanceMeters > 0 ? (routeDistanceMeters / 1000) : distanceToTarget);
+  const effectiveDistanceKm = currentPos
+    ? (remainingStepsDist > 0
+      ? (remainingStepsDist / 1000)
+      : (routeDistanceMeters > 0 ? (routeDistanceMeters / 1000) : distanceToTarget))
+    : null;
 
-  const remainingMinutes = routeDurationSeconds > 0
-    ? Math.max(1, Math.round((routeDurationSeconds * (effectiveDistanceKm / (routeDistanceMeters / 1000 || 1))) / 60))
-    : Math.max(1, Math.round(effectiveDistanceKm * 2.2));
+  const remainingMinutes = effectiveDistanceKm !== null
+    ? (routeDurationSeconds > 0
+      ? Math.max(1, Math.round((routeDurationSeconds * (effectiveDistanceKm / (routeDistanceMeters / 1000 || 1))) / 60))
+      : Math.max(1, Math.round(effectiveDistanceKm * 2.2)))
+    : null;
 
-  const etaDate = new Date(Date.now() + remainingMinutes * 60000);
-  const etaTimeString = etaDate.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-  const formattedDist = effectiveDistanceKm < 1 
-    ? `${Math.round(effectiveDistanceKm * 1000)} m` 
-    : `${effectiveDistanceKm.toFixed(1).replace('.', ',')} km`;
-
-  const openYandexNavi = () => {
-    if (!targetStation?.lat || !targetStation?.lng) return;
-    const tLat = Number(targetStation.lat);
-    const tLng = Number(targetStation.lng);
-    const sLat = currentPos.lat;
-    const sLng = currentPos.lng;
-    const yandexWeb = `https://yandex.com/maps/?rtext=${sLat},${sLng}~${tLat},${tLng}&rtt=auto`;
-    const yandexApp = `yandexnavi://build_route_on_map?lat_to=${tLat}&lon_to=${tLng}`;
-    window.location.href = yandexApp;
-    setTimeout(() => {
-      window.open(yandexWeb, '_blank');
-    }, 600);
-    setShowExternalNavSheet(false);
-  };
-
-  const openGoogleMaps = () => {
-    if (!targetStation?.lat || !targetStation?.lng) return;
-    const tLat = Number(targetStation.lat);
-    const tLng = Number(targetStation.lng);
-    const sLat = currentPos.lat;
-    const sLng = currentPos.lng;
-    const url = `https://www.google.com/maps/dir/?api=1&origin=${sLat},${sLng}&destination=${tLat},${tLng}&travelmode=driving`;
-    window.open(url, '_blank');
-    setShowExternalNavSheet(false);
-  };
+  const etaDate = remainingMinutes !== null ? new Date(Date.now() + remainingMinutes * 60000) : null;
+  const etaTimeString = etaDate ? etaDate.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '--:--';
+  const formattedDist = effectiveDistanceKm !== null
+    ? (effectiveDistanceKm < 1
+      ? `${Math.round(effectiveDistanceKm * 1000)} m`
+      : `${effectiveDistanceKm.toFixed(1).replace('.', ',')} km`)
+    : '--';
 
   return (
     <div className="nav-mode-container">
@@ -649,12 +712,16 @@ export default function NavigationMode({ targetStation, userCoords, onClose }) {
         style={{ width: '100%', height: '100%', position: 'absolute', inset: 0 }} 
       />
 
-      {/* 2. TEPADAGI BURILISH VA YO'NALISH KARTASI (2-rasm stili) */}
+      {/* 2. TEPADAGI BURILISH VA YO'NALISH KARTASI */}
       {!isArrived ? (
-        <div className="nav-modern-top-banner">
+        <div
+          className={`nav-modern-top-banner${isGpsOff ? ' is-gps-off' : ''}`}
+          onClick={isGpsOff ? handleRetryGps : undefined}
+          title={isGpsOff ? "GPS ni qayta tekshirish" : undefined}
+        >
           <div className="nav-top-main">
             <div className="nav-turn-squircle">
-              <InstructionIcon size={28} color="#0c2340" strokeWidth={2.8} />
+              <BannerIcon size={28} color={isGpsOff ? '#dc2626' : '#0c2340'} strokeWidth={2.8} />
             </div>
             <div className="nav-inst-details">
               <div className="nav-dist-row">
@@ -666,8 +733,12 @@ export default function NavigationMode({ targetStation, userCoords, onClose }) {
             </div>
           </div>
           <div className="nav-top-subbar">
-            <Navigation size={12} color="#93c5fd" />
-            <span>Keyin: {nextStepName}, {nextStepDist}</span>
+            <Navigation size={12} color={isGpsOff ? '#fde047' : '#93c5fd'} />
+            <span>
+              {isGpsOff
+                ? "GPS yoqilgach marshrut shu yerning o'zida avtomatik chiziladi"
+                : `Keyin: ${nextStepName}, ${nextStepDist}`}
+            </span>
           </div>
         </div>
       ) : (
@@ -749,7 +820,9 @@ export default function NavigationMode({ targetStation, userCoords, onClose }) {
 
           <div className="nav-metrics-grid">
             <div className="nav-metric-col">
-              <div className="nav-metric-val">{remainingMinutes} daq</div>
+              <div className="nav-metric-val">
+                {remainingMinutes !== null ? `${remainingMinutes} daq` : '--'}
+              </div>
               <div className="nav-metric-lbl">Qolgan vaqt</div>
             </div>
             <div className="nav-metric-col">
@@ -762,25 +835,14 @@ export default function NavigationMode({ targetStation, userCoords, onClose }) {
             </div>
           </div>
 
-          <div className="nav-bottom-actions-row">
-            <button 
-              type="button" 
-              className="nav-btn-external-nav" 
-              onClick={() => setShowExternalNavSheet(true)}
-              title="Yandex yoki Google Xaritalar orqali ochish"
-            >
-              <ExternalLink size={16} strokeWidth={2.4} />
-              <span>Yandex / Google</span>
-            </button>
-            <button 
-              type="button" 
-              className="nav-btn-end-route-half" 
-              onClick={handleExitNav}
-            >
-              <X size={17} strokeWidth={2.5} />
-              <span>Yakunlash</span>
-            </button>
-          </div>
+          <button
+            type="button"
+            className="nav-btn-end-route"
+            onClick={handleExitNav}
+          >
+            <X size={17} strokeWidth={2.5} />
+            <span>Yakunlash</span>
+          </button>
         </div>
       ) : (
         /* YETIB KELGANDAGI MA'LUMOT KARTASI (2-rasm o'ng tomoni) */
@@ -845,52 +907,6 @@ export default function NavigationMode({ targetStation, userCoords, onClose }) {
         </div>
       )}
 
-      {/* TASHQI NAVIGATORLAR (YANDEX / GOOGLE) MODAL OYNASI */}
-      {showExternalNavSheet && (
-        <div className="nav-external-modal-overlay" onClick={() => setShowExternalNavSheet(false)}>
-          <div className="nav-external-modal-card" onClick={(e) => e.stopPropagation()}>
-            <div className="nav-external-modal-header">
-              <div className="nav-external-modal-title">Tashqi xaritada ochish</div>
-              <button 
-                type="button" 
-                className="nav-external-close-btn" 
-                onClick={() => setShowExternalNavSheet(false)}
-              >
-                <X size={18} />
-              </button>
-            </div>
-            <p className="nav-external-modal-subtitle">
-              Ovozli yo'nalish yoki batafsil tirbandliklar bilan borish uchun tanlang:
-            </p>
-
-            <button type="button" className="nav-ext-btn yandex" onClick={openYandexNavi}>
-              <div className="nav-ext-icon-box yandex-box">Я</div>
-              <div className="nav-ext-btn-info">
-                <div className="nav-ext-btn-name">Yandex Xarita / Navigator</div>
-                <div className="nav-ext-btn-desc">O'zbekistondagi eng mashhur ovozli navigator</div>
-              </div>
-            </button>
-
-            <button type="button" className="nav-ext-btn google" onClick={openGoogleMaps}>
-              <div className="nav-ext-icon-box google-box">
-                <MapPin size={20} color="#ea4335" />
-              </div>
-              <div className="nav-ext-btn-info">
-                <div className="nav-ext-btn-name">Google Maps</div>
-                <div className="nav-ext-btn-desc">Global Google xaritasi orqali marshrut</div>
-              </div>
-            </button>
-
-            <button 
-              type="button" 
-              className="nav-ext-cancel-btn"
-              onClick={() => setShowExternalNavSheet(false)}
-            >
-              Bekor qilish
-            </button>
-          </div>
-        </div>
-      )}
     </div>
   );
 }

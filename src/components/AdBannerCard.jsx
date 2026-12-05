@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { Fuel, ArrowRight, Megaphone, Sparkles, Zap, X, Phone, Send, Image as ImageIcon } from 'lucide-react';
+import { resolveMediaUrl, trackAdClick, trackAdView } from '../api/client';
 
 function isVideoUrl(url) {
   if (!url) return false;
@@ -16,8 +17,9 @@ function isVideoUrl(url) {
 }
 
 function formatTelUri(phone) {
-  if (!phone) return 'tel:+998901234567';
+  if (!phone) return '';
   let cleaned = phone.toString().replace(/[^\d+]/g, '');
+  if (!cleaned) return '';
   if (!cleaned.startsWith('+')) {
     if (cleaned.startsWith('998')) {
       cleaned = '+' + cleaned;
@@ -42,25 +44,15 @@ function getInitials(name) {
  */
 export function sendAdClick(slide) {
   if (!slide?.id) return;
-  const slideId = String(slide.id);
-  if (slideId.startsWith('sample')) return;
-
-  const apiBase = import.meta.env.VITE_API_URL || 'http://localhost:5000/api';
-  const signal = typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(3000) : undefined;
-  fetch(`${apiBase}/ads/${slideId}/click`, { method: 'POST', signal }).catch(() => {});
+  trackAdClick(slide.id);
 }
 
 /**
- * Reklama ko'rilishini (View/Impression) PostgreSQL bazasida qayd etish
+ * Reklama ko'rilishini (View/Impression) sessiya dublikatisiz PostgreSQL bazasida qayd etish
  */
 export function sendAdView(slide) {
   if (!slide?.id) return;
-  const slideId = String(slide.id);
-  if (slideId.startsWith('sample')) return;
-
-  const apiBase = import.meta.env.VITE_API_URL || 'http://localhost:5000/api';
-  const signal = typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(3000) : undefined;
-  fetch(`${apiBase}/ads/${slideId}/view`, { method: 'POST', signal }).catch(() => {});
+  trackAdView(slide.id);
 }
 
 // Standart gradient ranglar (Rasmsiz haqiqiy reklamalar foni uchun)
@@ -69,6 +61,30 @@ const DEFAULT_BG_GRADIENTS = [
   'radial-gradient(circle at 85% 20%, rgba(99, 102, 241, 0.35) 0%, transparent 60%), radial-gradient(circle at 15% 85%, rgba(59, 130, 246, 0.28) 0%, transparent 50%), linear-gradient(175deg, #1e1b4b 0%, #0f172a 55%, #080d1a 100%)',
   'radial-gradient(circle at 85% 20%, rgba(16, 185, 129, 0.35) 0%, transparent 60%), radial-gradient(circle at 15% 85%, rgba(14, 165, 233, 0.28) 0%, transparent 50%), linear-gradient(175deg, #064e3b 0%, #022c22 55%, #021a14 100%)',
 ];
+
+function normalizeAdSlides(ads = [], ad = null) {
+  const rawList = Array.isArray(ads) && ads.length > 0 ? ads : (ad ? [ad] : []);
+  const valid = rawList.filter((item) =>
+    Boolean(item && (item.title || item.video_url || item.media_url || item.imageUrl))
+  );
+  if (valid.length === 0) return [];
+  return valid.map((item, idx) => ({
+    id: item.id || `ad-${idx}`,
+    brand: item.brand || item.company_name || 'AX-Map Hamkor',
+    category: item.category || item.target_audience || '',
+    title: item.title || 'Reklama',
+    highlightWord: item.highlightWord
+      ? String(item.highlightWord)
+      : (typeof item.title === 'string' && item.title ? item.title.split(' ')[2] : null),
+    description: item.description || '',
+    mediaUrl: resolveMediaUrl(item.video_url || item.media_url || item.imageUrl || '') || null,
+    target_link: item.target_link || item.targetLink || item.link || null,
+    phone: item.contact_phone || item.phone || item.phone_number || '',
+    telegram: item.telegram || item.telegram_link || null,
+    bgGradient: DEFAULT_BG_GRADIENTS[idx % DEFAULT_BG_GRADIENTS.length],
+    iconType: 'fuel',
+  }));
+}
 
 /**
  * Reklama haqida modal oyna (Foydalanuvchi yuborgan rasmdagi holatda)
@@ -210,36 +226,53 @@ export function AdDetailModal({ slide, onClose, onOpenAdvertising }) {
 
           {/* Asosiy Amallar Qatori: Moviy [Qo'ng'iroq qilish] va [Telegram] */}
           <div className="ad-detail-modal-actions-row">
-            <a
-              href={telUri}
-              className="ad-detail-modal-btn-call"
-              onClick={handleCallClick}
-              title="Qo'ng'iroq qilish (bosing)"
-            >
-              <Phone size={18} />
-              <span>Qo'ng'iroq qilish</span>
-            </a>
+            {telUri ? (
+              <>
+                <a
+                  href={telUri}
+                  className="ad-detail-modal-btn-call"
+                  onClick={handleCallClick}
+                  title="Qo'ng'iroq qilish (bosing)"
+                >
+                  <Phone size={18} />
+                  <span>Qo'ng'iroq qilish</span>
+                </a>
 
-            <button
-              type="button"
-              className="ad-detail-modal-btn-telegram"
-              onClick={handleTelegramClick}
-              title="Telegram orqali bog'lanish"
-            >
-              <Send size={18} />
-            </button>
+                <button
+                  type="button"
+                  className="ad-detail-modal-btn-telegram"
+                  onClick={handleTelegramClick}
+                  title="Telegram orqali bog'lanish"
+                >
+                  <Send size={18} />
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                className="ad-detail-modal-btn-call"
+                onClick={handleTelegramClick}
+                title="Telegram orqali bog'lanish"
+                style={{ flex: 1 }}
+              >
+                <Send size={18} />
+                <span>Telegram orqali bog'lanish</span>
+              </button>
+            )}
           </div>
 
-          {/* Telefon Raqami (bosganda telefon terish ochiladi) */}
-          <div className="ad-detail-modal-phone-row">
-            <a
-              href={telUri}
-              className="ad-detail-modal-phone-text-link"
-              onClick={handleCallClick}
-            >
-              {slide.phone || "+998 90 123 45 67"}
-            </a>
-          </div>
+          {/* Ommaviy aloqa telefoni faqat mavjud bo'lsagina ko'rsatiladi */}
+          {telUri && slide.phone && (
+            <div className="ad-detail-modal-phone-row">
+              <a
+                href={telUri}
+                className="ad-detail-modal-phone-text-link"
+                onClick={handleCallClick}
+              >
+                {slide.phone}
+              </a>
+            </div>
+          )}
         </div>
 
         {/* Modal Pastki Qatori: [Reklama] va [Reklama joylash] */}
@@ -269,28 +302,7 @@ export function DesktopSideBanner({
   customClass = '',
   onOpenAdvertising,
 }) {
-  const slides = useMemo(() => {
-    const rawList = Array.isArray(ads) && ads.length > 0 ? ads : (ad ? [ad] : []);
-    const valid = rawList.filter(item => Boolean(item && (item.title || item.video_url || item.media_url || item.imageUrl)));
-    if (valid.length > 0) {
-      return valid.map((item, idx) => ({
-        id: item.id || `ad-${idx}`,
-        brand: item.brand || item.company_name || item.advertiser_name || item.advertiserName || "AX-Map Hamkor",
-        category: item.category || item.target_audience || "",
-        title: item.title || "Reklama",
-        highlightWord: item.highlightWord ? String(item.highlightWord) : (typeof item.title === 'string' && item.title ? item.title.split(' ')[2] : null),
-        description: item.description || "",
-        mediaUrl: item.video_url || item.media_url || item.imageUrl || null,
-        target_link: item.target_link || item.targetLink || item.link || null,
-        phone: item.advertiser_phone || item.advertiserPhone || item.phone || item.phone_number || "+998 90 123 45 67",
-        telegram: item.telegram || item.telegram_link || null,
-        bgGradient: DEFAULT_BG_GRADIENTS[idx % DEFAULT_BG_GRADIENTS.length],
-        iconType: 'fuel',
-      }));
-    }
-    // Faqat admin kiritgan haqiqiy reklamalar ko'rsatiladi (namuna slaydlar yo'q)
-    return [];
-  }, [ads, ad]);
+  const slides = useMemo(() => normalizeAdSlides(ads, ad), [ads, ad]);
 
   const [currentIndex, setCurrentIndex] = useState(0);
   const [activeModalSlide, setActiveModalSlide] = useState(null);
@@ -359,14 +371,14 @@ export function DesktopSideBanner({
     return () => clearInterval(timer);
   }, [totalCount, isBannerVisible, handleNext]);
 
-  // Slayd kamida 1 soniya ko'rsatilganda ko'rishlar sonini avtomatik qayd etish (view tracking)
+  // Slayd ekranda haqiqatda ko'rinib turgandagina ko'rishlar sonini qayd etish (view tracking)
   useEffect(() => {
-    if (!currentSlide?.id) return;
+    if (!currentSlide?.id || !isBannerVisible) return;
     const timer = setTimeout(() => {
       sendAdView(currentSlide);
     }, 1000);
     return () => clearTimeout(timer);
-  }, [currentSlide?.id]);
+  }, [currentSlide?.id, isBannerVisible]);
 
   /**
    * Reklama yoki Batafsil bosilganda:
@@ -565,34 +577,52 @@ export function DesktopSideBanner({
  * Mobil banner uchun ham moslashtirilgan ko'rinish
  */
 export function MobileAdBanner({ ads = [], ad = null, onOpenAdvertising }) {
-  const slides = useMemo(() => {
-    const rawList = Array.isArray(ads) && ads.length > 0 ? ads : (ad ? [ad] : []);
-    const valid = rawList.filter(item => Boolean(item && (item.title || item.video_url || item.media_url || item.imageUrl)));
-    if (valid.length > 0) {
-      return valid.map((item, idx) => ({
-        id: item.id || `ad-${idx}`,
-        brand: item.brand || item.company_name || item.advertiser_name || item.advertiserName || "AX-Map Hamkor",
-        category: item.category || item.target_audience || "",
-        title: item.title || "Reklama",
-        highlightWord: item.highlightWord ? String(item.highlightWord) : (typeof item.title === 'string' && item.title ? item.title.split(' ')[2] : null),
-        description: item.description || "",
-        mediaUrl: item.video_url || item.media_url || item.imageUrl || null,
-        target_link: item.target_link || item.targetLink || item.link || null,
-        phone: item.advertiser_phone || item.advertiserPhone || item.phone || item.phone_number || "+998 90 123 45 67",
-        telegram: item.telegram || item.telegram_link || null,
-        bgGradient: DEFAULT_BG_GRADIENTS[idx % DEFAULT_BG_GRADIENTS.length],
-        iconType: 'fuel',
-      }));
-    }
-    return [];
-  }, [ads, ad]);
+  const slides = useMemo(() => normalizeAdSlides(ads, ad), [ads, ad]);
 
   const [currentIndex, setCurrentIndex] = useState(0);
   const [activeModalSlide, setActiveModalSlide] = useState(null);
+  const [isMobileBannerVisible, setIsMobileBannerVisible] = useState(() => {
+    if (typeof window === 'undefined') return false;
+    return window.innerWidth <= 768 && document.visibilityState !== 'hidden';
+  });
+  const mobileBoxRef = useRef(null);
 
   const totalCount = slides.length;
   const safeIndex = totalCount > 0 ? (currentIndex % totalCount) : 0;
   const currentSlide = totalCount > 0 ? slides[safeIndex] : null;
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+    let intersectVisible = window.innerWidth <= 768;
+
+    const syncVisibility = () => {
+      setIsMobileBannerVisible(
+        intersectVisible && document.visibilityState !== 'hidden' && window.innerWidth <= 768
+      );
+    };
+
+    let io = null;
+    if (typeof IntersectionObserver !== 'undefined' && mobileBoxRef.current) {
+      io = new IntersectionObserver(
+        (entries) => {
+          intersectVisible = Boolean(entries[0]?.isIntersecting);
+          syncVisibility();
+        },
+        { threshold: 0.05 }
+      );
+      io.observe(mobileBoxRef.current);
+    }
+
+    document.addEventListener('visibilitychange', syncVisibility);
+    window.addEventListener('resize', syncVisibility, { passive: true });
+    syncVisibility();
+
+    return () => {
+      io?.disconnect();
+      document.removeEventListener('visibilitychange', syncVisibility);
+      window.removeEventListener('resize', syncVisibility);
+    };
+  }, [totalCount]);
 
   const handleNext = useCallback(() => {
     if (totalCount <= 1) return;
@@ -600,21 +630,21 @@ export function MobileAdBanner({ ads = [], ad = null, onOpenAdvertising }) {
   }, [totalCount]);
 
   useEffect(() => {
-    if (totalCount <= 1) return;
+    if (totalCount <= 1 || !isMobileBannerVisible) return;
     const timer = setInterval(() => {
       handleNext();
     }, 6000);
     return () => clearInterval(timer);
-  }, [totalCount, handleNext]);
+  }, [totalCount, isMobileBannerVisible, handleNext]);
 
-  // Slayd ko'rilganda view tracking
+  // Slayd ekranda ko'rilgandagina view tracking
   useEffect(() => {
-    if (!currentSlide?.id) return;
+    if (!currentSlide?.id || !isMobileBannerVisible) return;
     const timer = setTimeout(() => {
       sendAdView(currentSlide);
     }, 1000);
     return () => clearTimeout(timer);
-  }, [currentSlide?.id]);
+  }, [currentSlide?.id, isMobileBannerVisible]);
 
   const handleAdAction = (slide) => {
     if (!slide) return;
@@ -660,7 +690,7 @@ export function MobileAdBanner({ ads = [], ad = null, onOpenAdvertising }) {
 
   return (
     <>
-      <div className="mobile-ad-banner-box">
+      <div className="mobile-ad-banner-box" ref={mobileBoxRef}>
         <div className="side-banner-card-wrap mobile-version">
           <div className="side-banner-top-bar">
             <div className="side-banner-badge-reklama">

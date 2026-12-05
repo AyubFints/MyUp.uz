@@ -1,5 +1,12 @@
 import { query } from '../config/db.js';
 import { getLiveTrafficStats } from './analyticsController.js';
+import {
+  persistMediaValue,
+  persistStationImages,
+  persistVerificationImages,
+  resolveStationImages,
+  resolveVerificationImages,
+} from '../utils/mediaStorage.js';
 
 const isUuid = (id) =>
   typeof id === 'string' &&
@@ -130,7 +137,42 @@ export const getAllStationsAdmin = async (req, res) => {
       'Expires': '0',
     });
 
-    res.json({ success: true, count: result.rows.length, stations: result.rows });
+    const stations = isCompact
+      ? result.rows
+      : result.rows.map((st) => {
+          let imgs = st.images;
+          if (typeof imgs === 'string') {
+            try { imgs = JSON.parse(imgs); } catch { imgs = []; }
+          }
+          const imgsArr = Array.isArray(imgs) ? imgs : [];
+          let verif = st.verificationImages;
+          if (typeof verif === 'string') {
+            try { verif = JSON.parse(verif); } catch { verif = {}; }
+          }
+          const hasImgData = imgsArr.some((x) => typeof x === 'string' && x.trim().startsWith('data:'));
+          const hasVerifData =
+            verif &&
+            typeof verif === 'object' &&
+            Object.values(verif).some((v) => typeof v === 'string' && v.trim().startsWith('data:'));
+
+          const cleanImgs = hasImgData ? persistStationImages(imgsArr) : imgsArr;
+          const cleanVerif = hasVerifData ? persistVerificationImages(verif, []) : verif;
+
+          if ((hasImgData || hasVerifData) && isUuid(st.id)) {
+            query(
+              `UPDATE stations SET images = $1::jsonb, verification_images = $2::jsonb, updated_at = CURRENT_TIMESTAMP WHERE id = $3`,
+              [JSON.stringify(cleanImgs), JSON.stringify(cleanVerif || {}), st.id]
+            ).catch(() => {});
+          }
+
+          return {
+            ...st,
+            images: resolveStationImages(cleanImgs, req),
+            verificationImages: resolveVerificationImages(cleanVerif, req),
+          };
+        });
+
+    res.json({ success: true, count: stations.length, stations });
   } catch (err) {
     console.error('GetAllStationsAdmin xatosi:', err);
     res.status(500).json({ success: false, message: 'Admin shahobchalarini yuklashda xatolik.' });
@@ -434,9 +476,13 @@ export const updateStationVerificationPhotos = async (req, res) => {
     }
 
     if (slot && image) {
-      currentVerif[slot] = image;
+      currentVerif[slot] = persistMediaValue(image, 'verification');
     } else if (verificationImages && typeof verificationImages === 'object') {
-      currentVerif = { ...currentVerif, ...verificationImages };
+      const converted = {};
+      for (const [k, v] of Object.entries(verificationImages)) {
+        converted[k] = v ? persistMediaValue(v, 'verification') : '';
+      }
+      currentVerif = { ...currentVerif, ...converted };
     }
 
     const result = await query(
@@ -444,10 +490,16 @@ export const updateStationVerificationPhotos = async (req, res) => {
       [JSON.stringify(currentVerif), id]
     );
 
+    const updatedRow = result.rows[0];
     res.json({
       success: true,
       message: 'Tekshiruv rasmi muvaffaqiyatli saqlandi!',
-      station: result.rows[0],
+      station: {
+        ...updatedRow,
+        images: resolveStationImages(updatedRow.images, req),
+        verification_images: resolveVerificationImages(updatedRow.verification_images, req),
+        verificationImages: resolveVerificationImages(updatedRow.verification_images, req),
+      },
     });
   } catch (err) {
     console.error('UpdateStationVerificationPhotos xatosi:', err);

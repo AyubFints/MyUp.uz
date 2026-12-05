@@ -1,21 +1,119 @@
 import crypto from 'crypto';
 import { pool, query } from '../config/db.js';
+import {
+  persistStationImages,
+  persistVerificationImages,
+  resolveStationImages,
+  resolveVerificationImages,
+} from '../utils/mediaStorage.js';
+
+const DEFAULT_STATION_IMAGE =
+  'https://images.unsplash.com/photo-1545459720-aac8509eb02c?auto=format&fit=crop&w=600&q=80';
 
 const isUuid = (id) => typeof id === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id);
+
+function normalizeJsonField(val, fallback) {
+  if (typeof val === 'string') {
+    try {
+      return JSON.parse(val);
+    } catch {
+      return fallback;
+    }
+  }
+  return val ?? fallback;
+}
+
+function sanitizeAndResolveStationMedia(st, req, { includePrivate = false } = {}) {
+  const rawImages = normalizeJsonField(st.images, []);
+  const rawImagesArr = Array.isArray(rawImages) ? rawImages : [];
+  const hasInlineImgData = rawImagesArr.some((img) => typeof img === 'string' && img.trim().startsWith('data:'));
+
+  const persistedImages = hasInlineImgData ? persistStationImages(rawImagesArr) : rawImagesArr;
+
+  let persistedVerif = normalizeJsonField(st.verificationImages ?? st.verification_images, {});
+  const hasInlineVerifData =
+    includePrivate &&
+    persistedVerif &&
+    typeof persistedVerif === 'object' &&
+    Object.values(persistedVerif).some((v) => typeof v === 'string' && v.trim().startsWith('data:'));
+
+  if (hasInlineVerifData) {
+    persistedVerif = persistVerificationImages(persistedVerif, []);
+  }
+
+  if ((hasInlineImgData || hasInlineVerifData) && isUuid(st.id)) {
+    if (hasInlineImgData && hasInlineVerifData) {
+      query(
+        `UPDATE stations SET images = $1::jsonb, verification_images = $2::jsonb, updated_at = CURRENT_TIMESTAMP WHERE id = $3`,
+        [JSON.stringify(persistedImages), JSON.stringify(persistedVerif), st.id]
+      ).catch(() => {});
+    } else if (hasInlineImgData) {
+      query(
+        `UPDATE stations SET images = $1::jsonb, updated_at = CURRENT_TIMESTAMP WHERE id = $2`,
+        [JSON.stringify(persistedImages), st.id]
+      ).catch(() => {});
+    } else if (hasInlineVerifData) {
+      query(
+        `UPDATE stations SET verification_images = $1::jsonb, updated_at = CURRENT_TIMESTAMP WHERE id = $2`,
+        [JSON.stringify(persistedVerif), st.id]
+      ).catch(() => {});
+    }
+  }
+
+  const resolvedImages = resolveStationImages(persistedImages, req);
+  const publicImages = resolvedImages.length > 0 ? resolvedImages : [DEFAULT_STATION_IMAGE];
+
+  const base = {
+    id: st.id,
+    name: st.name,
+    lat: st.lat,
+    lng: st.lng,
+    address: st.address,
+    city: st.city,
+    phone: st.phone,
+    isOpen: st.isOpen,
+    reopenTime: st.reopenTime,
+    rating: st.rating,
+    ratingCount: st.ratingCount,
+    isApproved: st.isApproved,
+    status: st.status,
+    createdAt: st.createdAt,
+    description: st.description,
+    images: publicImages,
+    types: st.types,
+    type: st.type,
+    gasPressure: st.gasPressure,
+    prices: st.prices,
+    pressures: st.pressures,
+    amenities: st.amenities,
+    payments: st.payments,
+  };
+
+  if (includePrivate) {
+    base.ownerId = st.ownerId ?? st.owner_id ?? null;
+    base.rejectedAt = st.rejectedAt ?? null;
+    base.rejectedSeenAt = st.rejectedSeenAt ?? null;
+    base.verificationImages = resolveVerificationImages(persistedVerif, req);
+  }
+
+  return base;
+}
 
 // Barcha shahobchalarni olish (masofa hisoblash va filtrlar bilan)
 export const getAllStations = async (req, res) => {
   try {
     const { userLat, userLng, fuelType, city, all } = req.query;
-    const includeAll = all === 'true' || (req.user && req.user.role === 'super_admin');
+    const isAdminRequest = Boolean(req.user && (req.user.role === 'super_admin' || req.user.role === 'admin'));
+    const includeAll = (all === 'true' || all === '1') && isAdminRequest;
 
     let baseQuery = `
       SELECT 
         s.id, s.name, s.lat, s.lng, s.address, s.city, s.phone,
         s.is_open AS "isOpen", s.reopen_time AS "reopenTime",
-        s.rating, s.rating_count AS "ratingCount", s.owner_id AS "ownerId",
-        s.is_approved AS "isApproved", s.status, s.rejected_at AS "rejectedAt", s.rejected_seen_at AS "rejectedSeenAt", s.created_at AS "createdAt",
-        s.description, s.images, s.verification_images AS "verificationImages", s.types, s.gas_pressure AS "gasPressure",
+        s.rating, s.rating_count AS "ratingCount",
+        ${isAdminRequest ? 's.owner_id AS "ownerId", s.rejected_at AS "rejectedAt", s.rejected_seen_at AS "rejectedSeenAt", s.verification_images AS "verificationImages",' : ''}
+        s.is_approved AS "isApproved", s.status, s.created_at AS "createdAt",
+        s.description, s.images, s.types, s.gas_pressure AS "gasPressure",
         COALESCE(
           json_object_agg(
             fp.fuel_type, fp.price
@@ -57,14 +155,15 @@ export const getAllStations = async (req, res) => {
 
       const metanP = st.pressures?.metan || st.gasPressure || (typeList.includes('metan') ? 200 : null);
 
-      return {
-        ...st,
-        type: typeList,
-        gasPressure: metanP,
-        images: Array.isArray(st.images) && st.images.length > 0 
-          ? st.images 
-          : ['https://images.unsplash.com/photo-1545459720-aac8509eb02c?auto=format&fit=crop&w=600&q=80'],
-      };
+      return sanitizeAndResolveStationMedia(
+        {
+          ...st,
+          type: typeList,
+          gasPressure: metanP,
+        },
+        req,
+        { includePrivate: isAdminRequest }
+      );
     });
 
     // Masofani hisoblash (Haversine km)
@@ -199,18 +298,22 @@ export const getMyStations = async (req, res) => {
       const metanP = st.pressures?.metan || st.gasPressure || (typeList.includes('metan') ? 200 : null);
       const finalStatus = st.status || (st.isApproved ? 'approved' : 'pending');
       const isApprovedBool = Boolean(st.isApproved) && finalStatus !== 'rejected';
+      const sanitized = sanitizeAndResolveStationMedia(
+        {
+          ...st,
+          type: typeList,
+          gasPressure: metanP,
+        },
+        req,
+        { includePrivate: true }
+      );
       return {
-        ...st,
+        ...sanitized,
         isApproved: isApprovedBool,
         is_approved: isApprovedBool,
         status: finalStatus,
         rejectedAt: st.rejectedAt || null,
         rejectedSeenAt: st.rejectedSeenAt || null,
-        type: typeList,
-        gasPressure: metanP,
-        images: Array.isArray(st.images) && st.images.length > 0 
-          ? st.images 
-          : ['https://images.unsplash.com/photo-1545459720-aac8509eb02c?auto=format&fit=crop&w=600&q=80'],
       };
     });
 
@@ -410,21 +513,28 @@ export const createStation = async (req, res) => {
 
       if (dupCheck.rows.length > 0) {
         await client.query('COMMIT');
-        const existingSt = dupCheck.rows[0];
-        return res.status(200).json({
-          success: true,
-          station: {
-            ...existingSt,
-            type: existingSt.types || ['metan'],
+        const existingSt = sanitizeAndResolveStationMedia(
+          {
+            ...dupCheck.rows[0],
+            type: dupCheck.rows[0].types || ['metan'],
             prices: prices || {},
             pressures: pressures || {},
             amenities: amenities || {},
-            payments: payments || {}
+            payments: payments || {},
           },
+          req,
+          { includePrivate: true }
+        );
+        return res.status(200).json({
+          success: true,
+          station: existingSt,
           message: 'Shahobcha allaqachon qabul qilingan, moderatsiya ko\'rib chiqilmoqda.',
         });
       }
     }
+
+    const storedStationImages = persistStationImages(images);
+    const storedVerificationImages = persistVerificationImages(verificationImages, images);
 
     // 1. Foydalanuvchi hisobini yangilash (faqat hali faollashmagan bo'lsagina yangilaydi, row lock contention oldini olish)
     if (ownerId) {
@@ -455,14 +565,10 @@ export const createStation = async (req, res) => {
         isApproved,
         stationStatus,
         description || '',
-        JSON.stringify(Array.isArray(images) && images.length > 0 ? images : []),
+        JSON.stringify(storedStationImages),
         JSON.stringify(normalizedTypes),
         finalGasPressure,
-        JSON.stringify({
-          exterior: verificationImages?.exterior || (Array.isArray(images) ? images[0] : '') || '',
-          interior: verificationImages?.interior || (Array.isArray(images) ? images[1] : '') || '',
-          roadside: verificationImages?.roadside || (Array.isArray(images) ? images[2] : '') || '',
-        }),
+        JSON.stringify(storedVerificationImages),
       ]
     );
 
@@ -558,8 +664,8 @@ export const createStation = async (req, res) => {
       isApproved: station.is_approved,
       status: station.status || 'pending',
       description: station.description,
-      images: Array.isArray(station.images) ? station.images : (images || []),
-      verificationImages: station.verification_images || verificationImages || {},
+      images: resolveStationImages(Array.isArray(station.images) ? station.images : storedStationImages, req),
+      verificationImages: resolveVerificationImages(station.verification_images || storedVerificationImages, req),
       types: normalizedTypes,
       type: normalizedTypes,
       gasPressure: finalGasPressure,

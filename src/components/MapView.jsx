@@ -32,6 +32,8 @@ import {
 } from 'lucide-react';
 import { calculateDistance, formatDistance } from '../utils/distance';
 import { stationMatchesFuel, getBenzinSummaryPrices, getStationBenzinPrices } from '../utils/fuel';
+import { scoreStationSearch, compareSearchedStations } from '../utils/search';
+import { resolveMediaUrl, trackAdClick, trackAdView } from '../api/client';
 import { getAppMapStyle } from '../utils/mapStyle';
 
 // Vite muhitida MapLibre web workerini to'g'ri ulash
@@ -339,6 +341,7 @@ export default function MapView({
   searchQuery = '',
   showSidebar = false, // Faqat xarita bo'limida (activeTab === 'map') ko'rsatiladi
   userCoords = null,
+  isGpsActive = null,
   ads = [],
   onOpenAdvertising,
   onOpenProfile,
@@ -635,20 +638,26 @@ export default function MapView({
   }, [ads]);
 
   useEffect(() => {
-    const targetAd = mapBottomAd || mapSidebarAd;
-    if (targetAd?.id && !String(targetAd.id).startsWith('sample')) {
-      const apiBase = import.meta.env.VITE_API_URL || 'http://localhost:5000/api';
+    const targetAd = mapSidebarAd || mapBottomAd;
+    const canSeeSidebarAd = Boolean(showSidebar && !isMobile);
+    const canSeeBottomAd = Boolean(mapBottomAd && !isMobile);
+    const isVisibleSlot = Boolean((mapSidebarAd && canSeeSidebarAd) || (mapBottomAd && canSeeBottomAd));
+    if (
+      targetAd?.id &&
+      isVisibleSlot &&
+      typeof document !== 'undefined' &&
+      document.visibilityState !== 'hidden'
+    ) {
       const timer = setTimeout(() => {
-        fetch(`${apiBase}/ads/${targetAd.id}/view`, { method: 'POST' }).catch(() => {});
+        trackAdView(targetAd.id);
       }, 1000);
       return () => clearTimeout(timer);
     }
-  }, [mapBottomAd?.id, mapSidebarAd?.id]);
+  }, [mapBottomAd?.id, mapSidebarAd?.id, showSidebar, isMobile]);
 
   const handleOpenAdLink = (adItem) => {
     if (adItem && adItem.id) {
-      const apiBase = import.meta.env.VITE_API_URL || 'http://localhost:5000/api';
-      fetch(`${apiBase}/ads/${adItem.id}/click`, { method: 'POST' }).catch(() => {});
+      trackAdClick(adItem.id);
     }
     const link = adItem?.target_link || adItem?.targetLink || 'https://t.me/amaps_support';
     window.open(link.startsWith('http') ? link : `https://${link}`, '_blank');
@@ -674,12 +683,13 @@ export default function MapView({
       if (st && st.id) stationDict[st.id] = st;
     });
     const baseList = Object.values(stationDict);
-    const refLat = userPos ? userPos[0] : 41.311081;
-    const refLng = userPos ? userPos[1] : 69.240562;
+    const hasRealUserPos = Boolean(userPos && userPos[0] != null && userPos[1] != null);
 
     return baseList.map((st) => ({
       ...st,
-      distanceKm: calculateDistance(refLat, refLng, Number(st.lat), Number(st.lng)),
+      distanceKm: hasRealUserPos
+        ? calculateDistance(userPos[0], userPos[1], Number(st.lat), Number(st.lng))
+        : null,
     }));
   }, [stations, userPos]);
 
@@ -689,52 +699,42 @@ export default function MapView({
 
   // Saralangan va filtrlangan shahobchalar ro'yxati
   const filteredStationList = useMemo(() => {
-    let list = [...effectiveStations];
+    const rawQ = (sidebarSearch || searchQuery || '').trim();
+    const hasSearch = rawQ.length > 0;
+    let list = [];
 
-    const q = (sidebarSearch || searchQuery || '').trim().toLowerCase();
-    if (q) {
-      list = list.filter((st) => {
-        let matches =
-          st.name?.toLowerCase().includes(q) ||
-          st.brand?.toLowerCase().includes(q) ||
-          st.address?.toLowerCase().includes(q);
-        if (!matches) {
-          if (
-            q.includes('benzin') ||
-            q.includes('a92') ||
-            q.includes('ai92') ||
-            q.includes('a90') ||
-            q.includes('ai90') ||
-            q.includes('a95') ||
-            q.includes('ai95') ||
-            q.includes('a80') ||
-            q.includes('ai80')
-          ) {
-            matches = stationMatchesFuel(st, 'benzin');
-          } else if (q.includes('metan')) {
-            matches = stationMatchesFuel(st, 'metan');
-          } else if (q.includes('propan')) {
-            matches = stationMatchesFuel(st, 'propan');
-          } else if (q.includes('gaz')) {
-            matches = stationMatchesFuel(st, 'gaz');
-          } else if (q.includes('elektr') || q.includes('tok') || q.includes('ev')) {
-            matches = stationMatchesFuel(st, 'elektr');
-          }
-        }
-        return matches;
-      });
-    }
+    for (let i = 0; i < effectiveStations.length; i++) {
+      const st = effectiveStations[i];
+      let searchScore = 100;
+      let searchIsDirect = true;
 
-    if (selectedFuelType && selectedFuelType !== 'all') {
-      list = list.filter((st) => stationMatchesFuel(st, selectedFuelType));
-      if (selectedFuelType === 'benzin' && effectiveBenzinGrade !== 'all') {
-        list = list.filter((st) => stationMatchesFuel(st, effectiveBenzinGrade));
+      if (hasSearch) {
+        const match = scoreStationSearch(st, rawQ);
+        if (!match || match.score <= 0) continue;
+        searchScore = match.score;
+        searchIsDirect = match.isDirect;
       }
+
+      if (selectedFuelType && selectedFuelType !== 'all') {
+        if (!stationMatchesFuel(st, selectedFuelType)) continue;
+        if (selectedFuelType === 'benzin' && effectiveBenzinGrade !== 'all') {
+          if (!stationMatchesFuel(st, effectiveBenzinGrade)) continue;
+        }
+      }
+
+      list.push(hasSearch ? { ...st, searchScore, searchIsDirect } : st);
     }
 
     const currentSort = isMobile ? mobileSortMode : quickSortMode;
-    if (currentSort === 'nearest') {
-      list.sort((a, b) => (a.distanceKm || 0) - (b.distanceKm || 0));
+    const hasRealLocation =
+      isGpsActive !== null
+        ? Boolean(isGpsActive && userCoords?.lat && userCoords?.lng)
+        : Boolean(userCoords?.lat && userCoords?.lng);
+
+    if (hasSearch && currentSort === 'nearest') {
+      list.sort((a, b) => compareSearchedStations(a, b, { hasRealLocation }));
+    } else if (currentSort === 'nearest') {
+      list.sort((a, b) => (a.distanceKm ?? Infinity) - (b.distanceKm ?? Infinity));
     } else if (currentSort === 'cheapest') {
       const getPrice = (st) => {
         if (selectedFuelType === 'benzin') {
@@ -766,7 +766,7 @@ export default function MapView({
     }
 
     return list;
-  }, [effectiveStations, sidebarSearch, searchQuery, selectedFuelType, quickSortMode, mobileSortMode, isMobile]);
+  }, [effectiveStations, sidebarSearch, searchQuery, selectedFuelType, effectiveBenzinGrade, quickSortMode, mobileSortMode, isMobile, isGpsActive, userCoords]);
 
   // Faol tanlangan shahobcha
   const highlightedStation = useMemo(() => {
@@ -857,7 +857,7 @@ export default function MapView({
   );
 
   function formatCardDistance(km) {
-    if (km === undefined || km === null || isNaN(km)) return '354 m';
+    if (km === undefined || km === null || isNaN(km)) return '';
     if (km < 1) {
       return `${Math.round(km * 1000)} m`;
     }
@@ -1212,7 +1212,7 @@ export default function MapView({
         list = list.filter((st) => stationMatchesFuel(st, effectiveBenzinGrade));
       }
     }
-    list.sort((a, b) => (a.distanceKm || 0) - (b.distanceKm || 0));
+    list.sort((a, b) => (a.distanceKm ?? Infinity) - (b.distanceKm ?? Infinity));
 
     if (list.length > 0) {
       const best = list[0];
@@ -3461,10 +3461,12 @@ export default function MapView({
                       )}
                       <span>{highlightBadgeText || "Tanlangan shahobcha"}</span>
                     </span>
-                    <span className="yandex-highlight-dist">
-                      <MapPin size={11} strokeWidth={2.2} />
-                      <span>{formatDistance(highlightedStation.distanceKm)}</span>
-                    </span>
+                    {highlightedStation.distanceKm != null && (
+                      <span className="yandex-highlight-dist">
+                        <MapPin size={11} strokeWidth={2.2} />
+                        <span>{formatDistance(highlightedStation.distanceKm)}</span>
+                      </span>
+                    )}
                   </div>
                   <button
                     type="button"
@@ -3552,8 +3554,10 @@ export default function MapView({
         <div className="yandex-sidebar-ad-slot-wrapper hide-on-mobile">
           {mapSidebarAd ? (
             (() => {
-              const mediaUrl = mapSidebarAd.video_url || mapSidebarAd.media_url || mapSidebarAd.image_url || '';
-              const isVideo = mediaUrl && (mediaUrl.endsWith('.mp4') || mediaUrl.endsWith('.webm') || mediaUrl.startsWith('data:video'));
+              const rawMediaUrl = mapSidebarAd.video_url || mapSidebarAd.media_url || mapSidebarAd.image_url || '';
+              const mediaUrl = resolveMediaUrl(rawMediaUrl);
+              const lowerMedia = mediaUrl.toLowerCase();
+              const isVideo = Boolean(lowerMedia && (lowerMedia.includes('.mp4') || lowerMedia.includes('.webm') || lowerMedia.startsWith('data:video')));
               return (
                 <div
                   className="yandex-sidebar-ad-card active-ad"
@@ -3762,7 +3766,7 @@ export default function MapView({
                 setMobileSortMode('nearest');
                 setQuickSortMode('nearest');
                 if (filteredStationList.length > 0) {
-                  const sorted = [...filteredStationList].sort((a, b) => (a.distanceKm || 0) - (b.distanceKm || 0));
+                  const sorted = [...filteredStationList].sort((a, b) => (a.distanceKm ?? Infinity) - (b.distanceKm ?? Infinity));
                   if (sorted[0]) {
                     setMobileActiveStationId(sorted[0].id);
                     mapRef.current?.flyTo({
@@ -3876,11 +3880,13 @@ export default function MapView({
                       </div>
                     </div>
 
-                    <div className="mobile-card-meta-right">
-                      <span className="mobile-card-distance-val">
-                        {formatCardDistance(station.distanceKm)}
-                      </span>
-                    </div>
+                    {station.distanceKm !== null && station.distanceKm !== undefined && (
+                      <div className="mobile-card-meta-right">
+                        <span className="mobile-card-distance-val">
+                          {formatCardDistance(station.distanceKm)}
+                        </span>
+                      </div>
+                    )}
                   </div>
 
                   {/* 2-qator: 2 ta yoqilg'i narxi qutisi (Propan 5 500 so'm/l | AI-92 10 500 so'm/l) */}

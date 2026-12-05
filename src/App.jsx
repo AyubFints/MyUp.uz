@@ -18,10 +18,11 @@ import { CITIES, MOCK_NEWS, DEFAULT_THEME } from "./data/mockData";
 import { stationMatchesFuel, getBenzinSummaryPrices, getStationBenzinPrices, normalizeBenzinKey, formatBenzinLabel } from "./utils/fuel";
 
 import { calculateDistance } from "./utils/distance";
+import { scoreStationSearch, compareSearchedStations } from "./utils/search";
 import { playReopenAlertSound } from "./utils/audio";
 import { useIsInstalledApp } from "./utils/platform";
 import { DEFAULT_ACTIVE_ADS } from "./data/defaultAds";
-import api from "./api/client";
+import api, { resolveMediaUrl, trackAdClick, trackAdView } from "./api/client";
 import { compressImage } from "./utils/imageCompressor";
 import {
   Menu,
@@ -83,6 +84,93 @@ import {
 } from "lucide-react";
 import "./App.css";
 
+const MAX_INLINE_DATA_URL_CHARS = 2048;
+
+function sanitizeMediaUrlForCache(url) {
+  if (typeof url !== "string") return "";
+  const trimmed = url.trim();
+  if (!trimmed) return "";
+  if (trimmed.startsWith("data:") && trimmed.length > MAX_INLINE_DATA_URL_CHARS) {
+    return "";
+  }
+  return trimmed;
+}
+
+function sanitizePublicStationForCache(st) {
+  if (!st || typeof st !== "object") return null;
+  const {
+    verificationImages: _verif,
+    verification_images: _verifSnake,
+    ownerId: _ownerId,
+    owner_id: _ownerIdSnake,
+    rejectedAt: _rejAt,
+    rejectedSeenAt: _rejSeenAt,
+    ...rest
+  } = st;
+  const safeImages = Array.isArray(rest.images)
+    ? rest.images.map(sanitizeMediaUrlForCache).filter(Boolean)
+    : [];
+  return {
+    ...rest,
+    images: safeImages,
+  };
+}
+
+function sanitizeAdForCache(ad) {
+  if (!ad || typeof ad !== "object") return null;
+  const {
+    advertiser_name: _advName,
+    advertiserName: _advNameCamel,
+    advertiser_phone: _advPhone,
+    advertiserPhone: _advPhoneCamel,
+    price_uzs: _priceUzs,
+    priceUzs: _priceUzsCamel,
+    views_count: _views,
+    clicks_count: _clicks,
+    ...rest
+  } = ad;
+  const safeVideoUrl = sanitizeMediaUrlForCache(rest.video_url || rest.media_url || "");
+  return {
+    ...rest,
+    video_url: safeVideoUrl,
+    media_url: safeVideoUrl,
+  };
+}
+
+function prepareStoragePayload(key, data) {
+  if (key === "myup_cached_stations" && Array.isArray(data)) {
+    return data.map(sanitizePublicStationForCache).filter(Boolean);
+  }
+  if (key === "myup_cached_ads" && Array.isArray(data)) {
+    return data.map(sanitizeAdForCache).filter(Boolean);
+  }
+  return data;
+}
+
+function safeSetLocalStorage(key, data) {
+  const payload = prepareStoragePayload(key, data);
+  const serialized = JSON.stringify(payload);
+  // Katta keshlar brauzer 5MB limitini to'ldirib qo'ymasligi uchun himoya
+  if ((key === "myup_cached_stations" || key === "myup_cached_ads") && serialized.length > 500000) {
+    return false;
+  }
+  try {
+    localStorage.setItem(key, serialized);
+    return true;
+  } catch (e) {
+    // QuotaExceededError bo'lsa, avval katta ikkilamchi keshlarni bo'shatib qayta urinamiz
+    if (key !== "myup_cached_ads" && key !== "myup_cached_stations") {
+      try {
+        localStorage.removeItem("myup_cached_ads");
+        localStorage.removeItem("myup_cached_stations");
+        localStorage.setItem(key, serialized);
+        return true;
+      } catch {}
+    }
+    return false;
+  }
+}
+
 // Katta JSON ob'ektlarni localStorage ga yozishni animatsiya va scroll paytidan bo'sh vaqtga o'tkazish
 const pendingStorageTimers = new Map();
 function scheduleIdleStorageWrite(key, data) {
@@ -98,9 +186,7 @@ function scheduleIdleStorageWrite(key, data) {
   }
   const writeNow = () => {
     pendingStorageTimers.delete(key);
-    try {
-      localStorage.setItem(key, JSON.stringify(data));
-    } catch (e) {}
+    safeSetLocalStorage(key, data);
   };
   if (typeof window.requestIdleCallback === "function") {
     const id = window.requestIdleCallback(writeNow, { timeout: 1500 });
@@ -582,10 +668,15 @@ export default function App() {
   const [stations, setStations] = useState(() => {
     try {
       const cached = localStorage.getItem("myup_cached_stations");
-      const baseStations = cached ? JSON.parse(cached) : [];
+      if (!cached) return [];
+      const baseStations = JSON.parse(cached);
       if (!Array.isArray(baseStations)) return [];
+      const cleaned = baseStations.map(sanitizePublicStationForCache).filter(Boolean);
+      if (cached.length > 450000 || cached.includes("verificationImages") || cached.includes("data:image")) {
+        safeSetLocalStorage("myup_cached_stations", cleaned);
+      }
       const storedRatings = JSON.parse(localStorage.getItem("myup_custom_ratings") || "{}");
-      return baseStations.map((s) => {
+      return cleaned.map((s) => {
         if (s && storedRatings[s.id]) {
           return {
             ...s,
@@ -2151,13 +2242,18 @@ export default function App() {
   const [selectedBenzinGrade, setSelectedBenzinGrade] = useState("all"); // 'all' | 'ai92' | 'ai90' | 'ai95'
   const [fuelSortBy, setFuelSortBy] = useState("nearest"); // nearest, nearest_cheap, cheapest, nearest_best
 
-  // Jonli video reklamalar (A-Maps Super Admin orqali boshqariladi, Vercel va offline uchun DEFAULT_ACTIVE_ADS)
+  // Jonli video reklamalar (fayl/URL ko'rinishida; keshda katta Base64 saqlanmaydi)
   const [activeAds, setActiveAds] = useState(() => {
     try {
       const cached = localStorage.getItem("myup_cached_ads");
       if (cached) {
-        const parsed = JSON.parse(cached);
-        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+        if (cached.length > 450000 || cached.includes("data:video") || cached.includes("advertiser_phone")) {
+          localStorage.removeItem("myup_cached_ads");
+        } else {
+          const parsed = JSON.parse(cached);
+          const cleaned = Array.isArray(parsed) ? parsed.map(sanitizeAdForCache).filter(Boolean) : [];
+          if (cleaned.length > 0) return cleaned;
+        }
       }
     } catch (e) {}
     return Array.isArray(DEFAULT_ACTIVE_ADS) ? DEFAULT_ACTIVE_ADS : [];
@@ -2284,13 +2380,20 @@ export default function App() {
             return s;
           });
         } catch (e) {}
-        const approvedStations = mergedStations.filter(s => 
-          s && s.id && 
-          (s.isApproved === true || s.is_approved === true || s.status === 'approved') && 
-          s.status !== 'pending' &&
-          s.isApproved !== false && 
-          s.is_approved !== false
-        );
+        const approvedStations = mergedStations
+          .filter(
+            (s) =>
+              s &&
+              s.id &&
+              s.status !== "pending" &&
+              s.status !== "rejected" &&
+              s.isApproved !== false &&
+              s.is_approved !== false
+          )
+          .map((s) => ({
+            ...s,
+            images: Array.isArray(s.images) ? s.images.map((img) => resolveMediaUrl(img)).filter(Boolean) : [],
+          }));
         const dbStationIds = new Set(approvedStations.map((s) => s.id));
         handledLoadingFinish = true;
         runAfterSplashOrTransition("stations", () => {
@@ -2385,13 +2488,14 @@ export default function App() {
     scheduleIdleStorageWrite("myup_my_stations", myStations);
   }, [myStations, user?.id]);
 
-  // Super Admin reklamalarini tartiblash (1-joylangan reklama, 2-joylangan va h.k. tartibida):
+  // Super Admin reklamalarini tartiblash:
   const sortedAds = useMemo(() => {
     if (!Array.isArray(activeAds)) return [];
     return [...activeAds].sort((a, b) => {
-      const timeA = a.created_at ? new Date(a.created_at).getTime() : (Number(a.id) || 0);
-      const timeB = b.created_at ? new Date(b.created_at).getTime() : (Number(b.id) || 0);
-      return timeA - timeB;
+      if (a.created_at && b.created_at) {
+        return new Date(a.created_at).getTime() - new Date(b.created_at).getTime();
+      }
+      return 0;
     });
   }, [activeAds]);
 
@@ -2424,19 +2528,22 @@ export default function App() {
   }, [activeAds]);
 
   useEffect(() => {
-    if (homeMapBottomAd?.id && !String(homeMapBottomAd.id).startsWith('sample')) {
-      const apiBase = import.meta.env.VITE_API_URL || 'http://localhost:5000/api';
+    const isDesktop = typeof window === "undefined" || window.innerWidth > 768;
+    const isVisible =
+      activeTab === "home" &&
+      isDesktop &&
+      (typeof document === "undefined" || document.visibilityState !== "hidden");
+    if (homeMapBottomAd?.id && isVisible) {
       const timer = setTimeout(() => {
-        fetch(`${apiBase}/ads/${homeMapBottomAd.id}/view`, { method: 'POST' }).catch(() => {});
+        trackAdView(homeMapBottomAd.id);
       }, 1000);
       return () => clearTimeout(timer);
     }
-  }, [homeMapBottomAd?.id]);
+  }, [homeMapBottomAd?.id, activeTab]);
 
   const handleOpenAdLink = useCallback((adItem) => {
     if (adItem && adItem.id) {
-      const apiBase = import.meta.env.VITE_API_URL || 'http://localhost:5000/api';
-      fetch(`${apiBase}/ads/${adItem.id}/click`, { method: 'POST' }).catch(() => {});
+      trackAdClick(adItem.id);
     }
     const link = adItem?.target_link || adItem?.targetLink || 'https://t.me/amaps_support';
     window.open(link.startsWith('http') ? link : `https://${link}`, '_blank');
@@ -2813,7 +2920,7 @@ export default function App() {
           setLocationStatus("unsupported");
           setIsLocating(false);
           setIsGpsActive(false);
-          setUserCoords((prev) => prev || { lat: 41.311081, lng: 69.240562 });
+          setUserCoords((prev) => prev || null);
         }
         return;
       }
@@ -2856,7 +2963,7 @@ export default function App() {
         setIsGpsActive(false);
         setLocationStatus(status);
         setIsLocating(false);
-        setUserCoords((prev) => prev || { lat: 41.311081, lng: 69.240562 });
+        setUserCoords((prev) => prev || null);
       };
 
       const onLocationSuccess = (pos) => {
@@ -3158,18 +3265,19 @@ export default function App() {
     return () => clearInterval(interval);
   }, [finishLocatingWithNearestStations]);
 
-  // Standart ko'rinishga o'tish (foydalanuvchi "Standart xarita bo'yicha ko'rish"ni bosganda GPS eslatmalarini to'liq yo'qotish)
+  // Standart ko'rinishga o'tish (Toshkentga kamera markazini ochadi, lekin soxta GPS koordinatasi yozilmaydi)
   const handleUseDefaultLocation = () => {
-    const defaultCoords = { lat: 41.311081, lng: 69.240562 };
     requestSeqRef.current += 1;
     clearLocatingTimers(true);
     locatingInProgressRef.current = false;
-    setUserCoords(defaultCoords);
+    setIsGpsActive(false);
+    setUserCoords(null);
     setLocationStatus("ready");
-    setLocationAccuracyPercent(80);
+    setLocationAccuracyPercent(45);
     setIsLocating(false);
     setIsGpsDismissed(true);
     try {
+      sessionStorage.removeItem("axmap_user_coords");
       sessionStorage.setItem("myup_gps_dismissed", "true");
     } catch (e) {}
   };
@@ -3457,9 +3565,7 @@ export default function App() {
     });
     setStations((prev) => {
       const updated = prev.filter((s) => s.id !== stId);
-      try {
-        localStorage.setItem("myup_cached_stations", JSON.stringify(updated));
-      } catch (e) {}
+      safeSetLocalStorage("myup_cached_stations", updated);
       return updated;
     });
 
@@ -4097,16 +4203,19 @@ export default function App() {
 
   const allStationsList = useMemo(() => {
     const sourceList = Array.isArray(combinedUniqueStations) ? combinedUniqueStations : [];
+    const hasRealLocation = Boolean(isGpsActive && userCoords?.lat && userCoords?.lng);
     return sourceList.map((st) => ({
       ...st,
-      calculatedDistance: calculateDistance(
-        userCoords?.lat,
-        userCoords?.lng,
-        Number(st.lat),
-        Number(st.lng),
-      ),
+      calculatedDistance: hasRealLocation
+        ? calculateDistance(
+            userCoords.lat,
+            userCoords.lng,
+            Number(st.lat),
+            Number(st.lng),
+          )
+        : null,
     }));
-  }, [combinedUniqueStations, userCoords]);
+  }, [combinedUniqueStations, userCoords, isGpsActive]);
 
   const benzinGradesSummary = useMemo(() => {
     return getBenzinSummaryPrices(combinedUniqueStations);
@@ -4114,67 +4223,57 @@ export default function App() {
 
   const filteredStations = useMemo(() => {
     const allStations = Array.isArray(combinedUniqueStations) ? combinedUniqueStations : [];
+    const rawQuery = typeof searchQuery === "string" ? searchQuery.trim() : "";
+    const hasSearch = rawQuery.length > 0;
+    const hasRealLocation = Boolean(isGpsActive && userCoords?.lat && userCoords?.lng);
 
-    let result = allStations
-      .filter((st) => st && typeof st === "object" && st.id)
-      .map((st) => ({
+    let result = [];
+    for (let i = 0; i < allStations.length; i++) {
+      const st = allStations[i];
+      if (!st || typeof st !== "object" || !st.id) continue;
+
+      let searchScore = 100;
+      let searchIsDirect = true;
+      if (hasSearch) {
+        const match = scoreStationSearch(st, rawQuery);
+        if (!match || match.score <= 0) continue;
+        searchScore = match.score;
+        searchIsDirect = match.isDirect;
+      }
+
+      if (
+        (activeCategory === "fuel" || fuelSubFilter !== "all") &&
+        fuelSubFilter !== "all"
+      ) {
+        if (!stationMatchesFuel(st, fuelSubFilter)) {
+          continue;
+        }
+      }
+      if (fuelSubFilter === "benzin" && selectedBenzinGrade !== "all") {
+        if (!stationMatchesFuel(st, selectedBenzinGrade)) {
+          continue;
+        }
+      }
+
+      result.push({
         ...st,
-        calculatedDistance: calculateDistance(
-          userCoords?.lat,
-          userCoords?.lng,
-          Number(st.lat),
-          Number(st.lng),
-        ),
-      }))
-      .filter((st) => {
-        if (searchQuery && typeof searchQuery === "string" && searchQuery.trim()) {
-          const q = searchQuery.toLowerCase().trim();
-          let matches =
-            (st.name || "").toLowerCase().includes(q) ||
-            (st.brand || "").toLowerCase().includes(q) ||
-            (st.address || "").toLowerCase().includes(q);
-
-          // Agar benzin, A-92, A-90, A-95 yoki boshqa yoqilg'i so'z qidirilsa
-          if (!matches) {
-            if (
-              q.includes("benzin") ||
-              q.includes("a92") ||
-              q.includes("ai92") ||
-              q.includes("a90") ||
-              q.includes("ai90") ||
-              q.includes("a95") ||
-              q.includes("ai95") ||
-              q.includes("a80") ||
-              q.includes("ai80")
-            ) {
-              matches = stationMatchesFuel(st, "benzin");
-            } else if (q.includes("metan")) {
-              matches = stationMatchesFuel(st, "metan");
-            } else if (q.includes("propan")) {
-              matches = stationMatchesFuel(st, "propan");
-            } else if (q.includes("gaz")) {
-              matches = stationMatchesFuel(st, "gaz");
-            } else if (q.includes("elektr") || q.includes("tok") || q.includes("ev")) {
-              matches = stationMatchesFuel(st, "elektr");
-            }
-          }
-          if (!matches) return false;
-        }
-        if (
-          (activeCategory === "fuel" || fuelSubFilter !== "all") &&
-          fuelSubFilter !== "all"
-        ) {
-          if (!stationMatchesFuel(st, fuelSubFilter)) {
-            return false;
-          }
-        }
-        if (fuelSubFilter === "benzin" && selectedBenzinGrade !== "all") {
-          if (!stationMatchesFuel(st, selectedBenzinGrade)) {
-            return false;
-          }
-        }
-        return true;
+        calculatedDistance: hasRealLocation
+          ? calculateDistance(
+              userCoords.lat,
+              userCoords.lng,
+              Number(st.lat),
+              Number(st.lng),
+            )
+          : null,
+        searchScore,
+        searchIsDirect,
       });
+    }
+
+    if (hasSearch) {
+      result.sort((a, b) => compareSearchedStations(a, b, { hasRealLocation }));
+      return result;
+    }
 
     if (activeCategory === "fuel") {
       const getPrice = (st) => {
@@ -4200,7 +4299,7 @@ export default function App() {
 
       if (fuelSortBy === "nearest") {
         result.sort(
-          (a, b) => (a.calculatedDistance || 0) - (b.calculatedDistance || 0),
+          (a, b) => (a.calculatedDistance ?? Infinity) - (b.calculatedDistance ?? Infinity),
         );
       } else if (fuelSortBy === "cheapest") {
         result.sort((a, b) => {
@@ -4208,19 +4307,19 @@ export default function App() {
           const pB = getPrice(b);
           if (pA < pB) return -1;
           if (pA > pB) return 1;
-          return (a.calculatedDistance || 0) - (b.calculatedDistance || 0);
+          return (a.calculatedDistance ?? Infinity) - (b.calculatedDistance ?? Infinity);
         });
       } else if (fuelSortBy === "nearest_cheap") {
         result.sort((a, b) => {
-          const aNear = (a.calculatedDistance || 0) <= 20;
-          const bNear = (b.calculatedDistance || 0) <= 20;
+          const aNear = a.calculatedDistance !== null && a.calculatedDistance <= 20;
+          const bNear = b.calculatedDistance !== null && b.calculatedDistance <= 20;
           if (aNear && !bNear) return -1;
           if (!aNear && bNear) return 1;
           const pA = getPrice(a);
           const pB = getPrice(b);
           if (pA < pB) return -1;
           if (pA > pB) return 1;
-          return (a.calculatedDistance || 0) - (b.calculatedDistance || 0);
+          return (a.calculatedDistance ?? Infinity) - (b.calculatedDistance ?? Infinity);
         });
       } else if (fuelSortBy === "rating" || fuelSortBy === "nearest_best") {
         result.sort((a, b) => {
@@ -4230,12 +4329,12 @@ export default function App() {
           const cA = Number(a.reviewsCount) || 0;
           const cB = Number(b.reviewsCount) || 0;
           if (cB !== cA) return cB - cA;
-          return (a.calculatedDistance || 0) - (b.calculatedDistance || 0);
+          return (a.calculatedDistance ?? Infinity) - (b.calculatedDistance ?? Infinity);
         });
       }
-    } else {
+    } else if (hasRealLocation) {
       result.sort(
-        (a, b) => (a.calculatedDistance || 0) - (b.calculatedDistance || 0),
+        (a, b) => (a.calculatedDistance ?? Infinity) - (b.calculatedDistance ?? Infinity),
       );
     }
 
@@ -4245,8 +4344,10 @@ export default function App() {
     searchQuery,
     activeCategory,
     fuelSubFilter,
+    selectedBenzinGrade,
     fuelSortBy,
     userCoords,
+    isGpsActive,
   ]);
 
   // Telefon va kompyuterda dastlab barcha asosiy yaqin manzillarni to'liq ko'rsatish
@@ -4260,6 +4361,286 @@ export default function App() {
   const displayedStations = useMemo(() => {
     return filteredStations.slice(0, visibleStationCount);
   }, [filteredStations, visibleStationCount]);
+
+  const isSearchActive = Boolean(typeof searchQuery === "string" && searchQuery.trim().length > 0);
+  const [isMobileSearchEntering, setIsMobileSearchEntering] = useState(false);
+  const prevSearchActiveRef = useRef(false);
+
+  // Faqat mobil ko'rinishda (<= 768px) header qidiruvining pastga kengayib ochilishi va qaytib yopilishi
+  const headerRef = useRef(null);
+  const searchCenterRef = useRef(null);
+  const searchBarRef = useRef(null);
+  const searchInputRef = useRef(null);
+  const [mobileSearchPhase, setMobileSearchPhase] = useState("collapsed"); // 'collapsed' | 'opening-init' | 'expanded' | 'closing'
+  const mobileSearchPhaseRef = useRef("collapsed");
+  const [mobileSearchStyle, setMobileSearchStyle] = useState(null);
+  const mobileSearchTimerRef = useRef(null);
+  const mobileSearchRafRef = useRef({ raf1: null, raf2: null });
+  const mobileSearchOpenMetaRef = useRef({ openedAt: 0, openScrollY: 0 });
+  const programmaticSearchScrollUntilRef = useRef(0);
+
+  const isMobileSearchOverlayVisible = mobileSearchPhase !== "collapsed";
+  const isMobileSearchExpanded =
+    mobileSearchPhase === "opening-init" || mobileSearchPhase === "expanded";
+
+  const clearMobileSearchTimers = useCallback(() => {
+    if (mobileSearchTimerRef.current) {
+      clearTimeout(mobileSearchTimerRef.current);
+      mobileSearchTimerRef.current = null;
+    }
+    if (mobileSearchRafRef.current.raf1) {
+      window.cancelAnimationFrame(mobileSearchRafRef.current.raf1);
+      mobileSearchRafRef.current.raf1 = null;
+    }
+    if (mobileSearchRafRef.current.raf2) {
+      window.cancelAnimationFrame(mobileSearchRafRef.current.raf2);
+      mobileSearchRafRef.current.raf2 = null;
+    }
+  }, []);
+
+  const openMobileSearch = useCallback(() => {
+    if (typeof window === "undefined" || window.innerWidth > 768) return;
+    if (
+      mobileSearchPhaseRef.current === "opening-init" ||
+      mobileSearchPhaseRef.current === "expanded"
+    ) {
+      return;
+    }
+
+    const barEl = searchBarRef.current;
+    const headerEl = headerRef.current;
+    if (!barEl || !headerEl) return;
+
+    clearMobileSearchTimers();
+
+    const startRect = barEl.getBoundingClientRect();
+    const headerRect = headerEl.getBoundingClientRect();
+    const targetTop = Math.round(headerRect.bottom) + 8;
+    const targetLeft = 10;
+    const targetWidth = Math.max(240, window.innerWidth - 20);
+    const targetHeight = 46;
+    const currentScrollY = Math.max(
+      0,
+      window.scrollY || 0,
+      document.scrollingElement?.scrollTop || 0,
+      document.documentElement?.scrollTop || 0
+    );
+
+    mobileSearchOpenMetaRef.current = {
+      openedAt: Date.now(),
+      openScrollY: currentScrollY,
+    };
+
+    const prefersReducedMotion =
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+    if (prefersReducedMotion) {
+      mobileSearchPhaseRef.current = "expanded";
+      setMobileSearchStyle({
+        "--ms-top": `${targetTop}px`,
+        "--ms-left": `${targetLeft}px`,
+        "--ms-width": `${targetWidth}px`,
+        "--ms-height": `${targetHeight}px`,
+      });
+      setMobileSearchPhase("expanded");
+      return;
+    }
+
+    mobileSearchPhaseRef.current = "opening-init";
+    setMobileSearchStyle({
+      "--ms-top": `${Math.round(startRect.top)}px`,
+      "--ms-left": `${Math.round(startRect.left)}px`,
+      "--ms-width": `${Math.round(startRect.width)}px`,
+      "--ms-height": `${Math.round(startRect.height)}px`,
+    });
+    setMobileSearchPhase("opening-init");
+
+    mobileSearchRafRef.current.raf1 = window.requestAnimationFrame(() => {
+      mobileSearchRafRef.current.raf1 = null;
+      mobileSearchRafRef.current.raf2 = window.requestAnimationFrame(() => {
+        mobileSearchRafRef.current.raf2 = null;
+        mobileSearchPhaseRef.current = "expanded";
+        setMobileSearchPhase("expanded");
+        setMobileSearchStyle({
+          "--ms-top": `${targetTop}px`,
+          "--ms-left": `${targetLeft}px`,
+          "--ms-width": `${targetWidth}px`,
+          "--ms-height": `${targetHeight}px`,
+        });
+      });
+    });
+  }, [clearMobileSearchTimers]);
+
+  const closeMobileSearch = useCallback(() => {
+    if (typeof window === "undefined") return;
+    if (
+      mobileSearchPhaseRef.current !== "opening-init" &&
+      mobileSearchPhaseRef.current !== "expanded"
+    ) {
+      return;
+    }
+
+    clearMobileSearchTimers();
+
+    if (searchInputRef.current && document.activeElement === searchInputRef.current) {
+      searchInputRef.current.blur();
+    }
+
+    const slotRect = searchCenterRef.current?.getBoundingClientRect();
+    const prefersReducedMotion =
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+    if (!slotRect || window.innerWidth > 768 || prefersReducedMotion) {
+      mobileSearchPhaseRef.current = "collapsed";
+      setMobileSearchPhase("collapsed");
+      setMobileSearchStyle(null);
+      return;
+    }
+
+    mobileSearchPhaseRef.current = "closing";
+    setMobileSearchPhase("closing");
+    setMobileSearchStyle({
+      "--ms-top": `${Math.round(slotRect.top)}px`,
+      "--ms-left": `${Math.round(slotRect.left)}px`,
+      "--ms-width": `${Math.round(slotRect.width)}px`,
+      "--ms-height": `${Math.round(slotRect.height)}px`,
+    });
+
+    mobileSearchTimerRef.current = setTimeout(() => {
+      mobileSearchTimerRef.current = null;
+      mobileSearchPhaseRef.current = "collapsed";
+      setMobileSearchPhase("collapsed");
+      setMobileSearchStyle(null);
+    }, 500);
+  }, [clearMobileSearchTimers]);
+
+  useEffect(() => {
+    return () => clearMobileSearchTimers();
+  }, [clearMobileSearchTimers]);
+
+  useEffect(() => {
+    if (!isMobileSearchExpanded || typeof window === "undefined") return;
+
+    let touchStartY = null;
+
+    const handleOutsidePointerDown = (e) => {
+      const target = e?.target;
+      if (searchBarRef.current && target && searchBarRef.current.contains(target)) {
+        return;
+      }
+      closeMobileSearch();
+    };
+
+    const handleTouchStartDoc = (e) => {
+      if (e.touches && e.touches.length === 1) {
+        touchStartY = e.touches[0].clientY;
+      }
+    };
+
+    const handleTouchMoveDoc = (e) => {
+      const target = e?.target;
+      if (searchBarRef.current && target && searchBarRef.current.contains(target)) {
+        return;
+      }
+      if (touchStartY !== null && e.touches && e.touches.length === 1) {
+        if (Math.abs(e.touches[0].clientY - touchStartY) >= 8) {
+          closeMobileSearch();
+        }
+      }
+    };
+
+    const handleWheelDoc = (e) => {
+      const target = e?.target;
+      if (searchBarRef.current && target && searchBarRef.current.contains(target)) {
+        return;
+      }
+      if (Math.abs(e.deltaY || 0) >= 2) {
+        closeMobileSearch();
+      }
+    };
+
+    const handleAnyScroll = (e) => {
+      const target = e?.target;
+      if (target && searchBarRef.current && searchBarRef.current.contains(target)) {
+        return;
+      }
+      const now = Date.now();
+      if (now < programmaticSearchScrollUntilRef.current) {
+        return;
+      }
+      const currentY = Math.max(
+        0,
+        window.scrollY || 0,
+        document.scrollingElement?.scrollTop || 0,
+        document.documentElement?.scrollTop || 0
+      );
+      if (
+        now - mobileSearchOpenMetaRef.current.openedAt < 350 &&
+        Math.abs(currentY - mobileSearchOpenMetaRef.current.openScrollY) < 15
+      ) {
+        return;
+      }
+      closeMobileSearch();
+    };
+
+    const handleResizeWindow = () => {
+      if (window.innerWidth > 768) {
+        clearMobileSearchTimers();
+        mobileSearchPhaseRef.current = "collapsed";
+        setMobileSearchPhase("collapsed");
+        setMobileSearchStyle(null);
+      } else if (headerRef.current) {
+        const headerRect = headerRef.current.getBoundingClientRect();
+        setMobileSearchStyle({
+          "--ms-top": `${Math.round(headerRect.bottom) + 8}px`,
+          "--ms-left": "10px",
+          "--ms-width": `${Math.max(240, window.innerWidth - 20)}px`,
+          "--ms-height": "46px",
+        });
+      }
+    };
+
+    window.addEventListener("pointerdown", handleOutsidePointerDown, true);
+    window.addEventListener("touchstart", handleTouchStartDoc, { passive: true });
+    window.addEventListener("touchmove", handleTouchMoveDoc, { passive: true });
+    window.addEventListener("wheel", handleWheelDoc, { passive: true });
+    window.addEventListener("scroll", handleAnyScroll, { passive: true, capture: true });
+    window.addEventListener("resize", handleResizeWindow, { passive: true });
+
+    return () => {
+      window.removeEventListener("pointerdown", handleOutsidePointerDown, true);
+      window.removeEventListener("touchstart", handleTouchStartDoc);
+      window.removeEventListener("touchmove", handleTouchMoveDoc);
+      window.removeEventListener("wheel", handleWheelDoc);
+      window.removeEventListener("scroll", handleAnyScroll, { capture: true });
+      window.removeEventListener("resize", handleResizeWindow);
+    };
+  }, [isMobileSearchExpanded, closeMobileSearch, clearMobileSearchTimers]);
+
+  useEffect(() => {
+    const wasActive = prevSearchActiveRef.current;
+    prevSearchActiveRef.current = isSearchActive;
+    if (!wasActive && isSearchActive && typeof window !== "undefined" && window.innerWidth <= 768) {
+      setIsMobileSearchEntering(true);
+      if (window.scrollY > 140) {
+        programmaticSearchScrollUntilRef.current = Date.now() + 700;
+        try {
+          window.scrollTo({ top: 0, behavior: "smooth" });
+        } catch {
+          window.scrollTo(0, 0);
+        }
+      }
+      const timer = setTimeout(() => {
+        setIsMobileSearchEntering(false);
+      }, 440);
+      return () => clearTimeout(timer);
+    }
+    if (!isSearchActive) {
+      setIsMobileSearchEntering(false);
+    }
+  }, [isSearchActive]);
 
   // Mobil telefon ko'rinishida scroll payti pastki navigatsiya (Hide on scroll),
   // yuqori header (Shrink header) va kartochkalar animatsiyasini boshqarish.
@@ -4753,11 +5134,18 @@ export default function App() {
     };
 
     scheduleFocusUpdate();
+    const postSearchTimer =
+      searchQuery && searchQuery.trim()
+        ? setTimeout(scheduleFocusUpdate, 360)
+        : null;
     window.addEventListener("scroll", scheduleFocusUpdate, { passive: true, capture: true });
     window.addEventListener("resize", scheduleFocusUpdate, { passive: true });
     return () => {
       if (rafId !== null) {
         window.cancelAnimationFrame(rafId);
+      }
+      if (postSearchTimer !== null) {
+        clearTimeout(postSearchTimer);
       }
       window.removeEventListener("scroll", scheduleFocusUpdate, { capture: true });
       window.removeEventListener("resize", scheduleFocusUpdate);
@@ -4916,7 +5304,16 @@ export default function App() {
       {/* NEW DARK HOME SPLIT LAYOUT */}
 
       {/* NEW GLOBAL DARK HEADER */}
-      <header className={`top-header ${isMobileHeaderCompact ? "mobile-header-compact" : ""}`}>
+      <header
+        ref={headerRef}
+        className={`top-header ${isMobileHeaderCompact ? "mobile-header-compact" : ""}${
+          mobileSearchPhase !== "collapsed" ? " mobile-search-floating" : ""
+        }${mobileSearchPhase === "opening-init" ? " mobile-search-instant" : ""}${
+          mobileSearchPhase === "expanded" || mobileSearchPhase === "closing"
+            ? " mobile-search-animating"
+            : ""
+        }${mobileSearchPhase === "expanded" ? " mobile-search-expanded" : ""}`}
+      >
         <div
           className="logo header-logo-container"
           onClick={() => handleTabChange("home")}
@@ -4934,13 +5331,41 @@ export default function App() {
         </div>
 
         {/* HEADER QIDIRUV (A-Maps.uz va Asosiy o'rtasidagi uzun qidiruv) */}
-        <div className="header-search-center">
-          <div className="header-search-bar">
+        <div ref={searchCenterRef} className="header-search-center">
+          <div
+            ref={searchBarRef}
+            className="header-search-bar"
+            style={mobileSearchStyle || undefined}
+            onClick={(e) => {
+              if (typeof window !== "undefined" && window.innerWidth <= 768) {
+                openMobileSearch();
+                const target = e.target;
+                if (
+                  target &&
+                  !(target.closest && target.closest(".header-search-clear")) &&
+                  searchInputRef.current &&
+                  document.activeElement !== searchInputRef.current
+                ) {
+                  try {
+                    searchInputRef.current.focus({ preventScroll: true });
+                  } catch {
+                    searchInputRef.current.focus();
+                  }
+                }
+              }
+            }}
+          >
             <Search size={18} className="header-search-icon" />
             <input
+              ref={searchInputRef}
               type="text"
               placeholder="Manzil yoki zapravka qidiring..."
               value={searchQuery}
+              onFocus={() => {
+                if (typeof window !== "undefined" && window.innerWidth <= 768) {
+                  openMobileSearch();
+                }
+              }}
               onChange={(e) => {
                 setSearchQuery(e.target.value);
                 if (activeTab !== "home" && activeTab !== "map") {
@@ -4949,11 +5374,22 @@ export default function App() {
               }}
               className="header-search-input"
             />
-            {searchQuery && (
+            {(searchQuery || isMobileSearchOverlayVisible) && (
               <button
+                type="button"
                 className="header-search-clear"
-                onClick={() => setSearchQuery("")}
-                title="Tozalash"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (searchQuery) {
+                    setSearchQuery("");
+                    searchInputRef.current?.focus();
+                  } else {
+                    closeMobileSearch();
+                  }
+                }}
+                title={searchQuery ? "Tozalash" : "Yopish"}
+                aria-label={searchQuery ? "Tozalash" : "Yopish"}
               >
                 <X size={14} />
               </button>
@@ -5202,10 +5638,15 @@ export default function App() {
               <div className="station-list">
                 {/* TELEFONDA HAR QANDAY HOLATDA DOIM TURADIGAN HARITA RASMI */}
                 <div
-                  className="mobile-map-find-banner"
-                  onClick={() => handleTabChange("map")}
+                  className={`mobile-map-find-banner${isSearchActive ? " is-search-hidden" : ""}`}
+                  onClick={() => {
+                    if (!isSearchActive) {
+                      handleTabChange("map");
+                    }
+                  }}
                   role="button"
-                  tabIndex={0}
+                  tabIndex={isSearchActive ? -1 : 0}
+                  aria-hidden={isSearchActive ? "true" : undefined}
                   title="Xaritadan topish"
                 >
                   <picture>
@@ -5337,29 +5778,33 @@ export default function App() {
                         </div>
                       </div>
                     )}
-                    {displayedStations.map((station) => (
-                      <StationCard
-                        key={station.id}
-                        station={station}
-                        userDistance={station.calculatedDistance}
-                        isFavorite={favorites.includes(station.id)}
-                        onToggleFavorite={handleToggleFavorite}
-                        onSelectStation={handleSelectStation}
-                        onNavigate={handleNavigate}
-                      />
-                    ))}
+                    <div
+                      className={`station-search-results-wrap${isSearchActive ? " is-search-results-active" : ""}${isMobileSearchEntering ? " is-mobile-search-entering" : ""}`}
+                    >
+                      {displayedStations.map((station) => (
+                        <StationCard
+                          key={station.id}
+                          station={station}
+                          userDistance={station.calculatedDistance}
+                          isFavorite={favorites.includes(station.id)}
+                          onToggleFavorite={handleToggleFavorite}
+                          onSelectStation={handleSelectStation}
+                          onNavigate={handleNavigate}
+                        />
+                      ))}
 
-                    {displayedStations.length === 0 && !isStationsLoading && (
-                      <div className="empty-stations-notice" style={{ textAlign: "center", padding: "40px 16px", color: "var(--text-muted, #94a3b8)" }}>
-                        <MapPinOff size={44} style={{ margin: "0 auto 12px", opacity: 0.6 }} />
-                        <h4 style={{ fontSize: "1rem", fontWeight: 600, margin: "0 0 6px", color: "var(--text-main, #f8fafc)" }}>
-                          Hech qanday shahobcha topilmadi
-                        </h4>
-                        <p style={{ fontSize: "0.82rem", maxWidth: "320px", margin: "0 auto" }}>
-                          Tanlangan parametrlar bo'yicha tasdiqlangan shahobchalar mavjud emas.
-                        </p>
-                      </div>
-                    )}
+                      {displayedStations.length === 0 && !isStationsLoading && (
+                        <div className="empty-stations-notice" style={{ textAlign: "center", padding: "40px 16px", color: "var(--text-muted, #94a3b8)" }}>
+                          <MapPinOff size={44} style={{ margin: "0 auto 12px", opacity: 0.6 }} />
+                          <h4 style={{ fontSize: "1rem", fontWeight: 600, margin: "0 0 6px", color: "var(--text-main, #f8fafc)" }}>
+                            Hech qanday shahobcha topilmadi
+                          </h4>
+                          <p style={{ fontSize: "0.82rem", maxWidth: "320px", margin: "0 auto" }}>
+                            Tanlangan parametrlar bo'yicha tasdiqlangan shahobchalar mavjud emas.
+                          </p>
+                        </div>
+                      )}
+                    </div>
 
                     {filteredStations.length > visibleStationCount && (
                       <div className="load-more-stations-container">
@@ -5432,6 +5877,7 @@ export default function App() {
                     searchQuery={searchQuery}
                     showSidebar={false}
                     userCoords={userCoords}
+                    isGpsActive={isGpsActive}
                     ads={activeAds}
                     onOpenAdvertising={() => handleTabChange("advertising")}
                   />
@@ -5447,13 +5893,32 @@ export default function App() {
                     role="button"
                     tabIndex={0}
                   >
-                    {(homeMapBottomAd.video_url || homeMapBottomAd.media_url) ? (
+                    {(homeMapBottomAd.video_url || homeMapBottomAd.media_url) ? (() => {
+                      const bottomAdMediaUrl = resolveMediaUrl(homeMapBottomAd.video_url || homeMapBottomAd.media_url);
+                      const lowerBottom = bottomAdMediaUrl.toLowerCase();
+                      const isBottomVideo =
+                        lowerBottom.includes(".mp4") ||
+                        lowerBottom.includes(".webm") ||
+                        lowerBottom.includes(".ogg") ||
+                        lowerBottom.startsWith("data:video");
+                      return (
                       <div className="home-desktop-ad-media-full">
-                        <img
-                          src={homeMapBottomAd.video_url || homeMapBottomAd.media_url}
-                          alt={homeMapBottomAd.title || 'Reklama'}
-                          className="home-desktop-ad-cover-img"
-                        />
+                        {isBottomVideo ? (
+                          <video
+                            src={bottomAdMediaUrl}
+                            autoPlay
+                            loop
+                            muted
+                            playsInline
+                            className="home-desktop-ad-cover-img"
+                          />
+                        ) : (
+                          <img
+                            src={bottomAdMediaUrl}
+                            alt={homeMapBottomAd.title || 'Reklama'}
+                            className="home-desktop-ad-cover-img"
+                          />
+                        )}
                         <div className="home-desktop-ad-media-overlay" />
                         <div className="home-desktop-ad-media-content">
                           <h4 className="home-desktop-ad-media-title">{homeMapBottomAd.title}</h4>
@@ -5473,7 +5938,8 @@ export default function App() {
                           </button>
                         </div>
                       </div>
-                    ) : (
+                      );
+                    })() : (
                       <div className="home-desktop-ad-center-box">
                         <h4 className="home-desktop-ad-title-large">{homeMapBottomAd.title}</h4>
                         {homeMapBottomAd.description && (
@@ -6883,6 +7349,7 @@ export default function App() {
               searchQuery={searchQuery}
               showSidebar={true}
               userCoords={userCoords}
+              isGpsActive={isGpsActive}
               ads={activeAds}
               onOpenAdvertising={() => handleTabChange("advertising")}
               onOpenProfile={() => handleTabChange("my")}
